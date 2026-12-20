@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+.venv/
+build/
+runs/
+*.pyc
+*.log
+*.local.json
+*.bak
+.pytest_cache/

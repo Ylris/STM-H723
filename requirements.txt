@@ -1,0 +1,5 @@
+PyQt5>=5.15.10,<5.16
+pyqtgraph==0.13.7
+pyserial==3.5
+numpy>=1.26,<2
+Pillow>=10.4

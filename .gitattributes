@@ -1,0 +1,6 @@
+firmware/st/** -text linguist-vendored
+desktop/UI.py -text linguist-generated
+desktop/image_rc.py -text linguist-generated
+*.bin binary
+*.command text eol=lf
+*.sh text eol=lf
