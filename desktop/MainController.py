@@ -18,6 +18,7 @@ from PyQt5 import QtGui as G
 from PyQt5 import QtWidgets as W
 from serial import Serial, SerialException
 from serial.tools.list_ports import comports
+from motor_test import MotorTest
 from settings import Settings
 from UI import Ui_MainWindow
 
@@ -36,7 +37,8 @@ class MainWindowController(W.QMainWindow):
         self.state = "OFFLINE"
         self.rx = bytearray()
         self.valid = self.wait_arm = False
-        self.can_test_motor = False
+        self.can_test_motor = self.can_run_motor = False
+        self.motor_dialog = None
         self.active = None
         self.last = None
         self.logfile = None
@@ -376,30 +378,23 @@ class MainWindowController(W.QMainWindow):
         for w in (u.pushButton_scan_begin, u.pushButton_scan_Tbegin):
             w.setEnabled(live and not self.active)
 
+        if self.motor_dialog:
+            if state in ("OFFLINE", "FAULT"):
+                self.motor_dialog.clear_motion()
+                self.motor_dialog.reject()
+            else:
+                self.motor_dialog.refresh()
+
     def test_motor(self):
-        if not self.can_test_motor or self.state != "LOCKED":
+        if not self.can_test_motor or self.state != "LOCKED" or self.motor_dialog:
             return
-        port = self.port
-        dialog = W.QMessageBox(self)
-        dialog.setIcon(W.QMessageBox.Warning)
-        dialog.setWindowTitle("仅限脱离机构的 5 V 电机")
-        dialog.setText("确认电机已与进针机构脱开，模拟板与偏置已断电？")
-        dialog.setInformativeText(
-            "固定用 PD8～PD11 经同相光耦接 IN1～IN4，独立 5 V 供电。\n"
-            "此测试独立于右侧参数，无电流保护。按下即走 8 整步，每步 100 ms，"
-            "随后断励磁。正反仅指相序。Esc 可停止。"
-        )
-        forward = dialog.addButton("正序 8 步", W.QMessageBox.ActionRole)
-        reverse = dialog.addButton("反序 8 步", W.QMessageBox.ActionRole)
-        dialog.setDefaultButton(dialog.addButton(W.QMessageBox.Cancel))
-        dialog.exec_()
-        clicked = dialog.clickedButton()
-        if clicked not in (forward, reverse):
-            return
-        if self.state != "LOCKED" or self.port is not port or not self.can_test_motor:
-            return
-        self.sync("STARTING")
-        self.send("@ULNTEST 8" if clicked is forward else "@ULNTEST -8")
+        dialog = self.motor_dialog = MotorTest(self)
+        try:
+            dialog.exec_()
+        finally:
+            dialog.halt()
+            self.motor_dialog = None
+            dialog.deleteLater()
 
     def refresh(self):
         p = self.ui.comboBox_UART_Port
@@ -453,6 +448,8 @@ class MainWindowController(W.QMainWindow):
             self.disconnect(str(e))
 
     def stop(self):
+        if self.motor_dialog:
+            self.motor_dialog.clear_motion()
         self.wait_arm = False
         self.send("@STOP")
         if self.port:
@@ -474,7 +471,7 @@ class MainWindowController(W.QMainWindow):
 
     def disconnect(self, reason=""):
         self.wait_arm = self.valid = False
-        self.can_test_motor = False
+        self.can_test_motor = self.can_run_motor = False
         if self.port:
             try:
                 if self.state != "CONNECTING":
@@ -567,6 +564,9 @@ class MainWindowController(W.QMainWindow):
             return
         if not self.valid:
             return
+        if key == "CAP" and data == "ULNRUN":
+            self.can_run_motor = True
+            return
         if key == "CAP" and data == "ULNTEST":
             self.can_test_motor = True
             self.sync(self.state)
@@ -601,6 +601,7 @@ class MainWindowController(W.QMainWindow):
                     "OVERCURRENT_OR_RAIL": "过流或 ADC 饱和，先检查样品间隙。",
                     "STEP_BUDGET": "步进电机未启用、偏置为零或超出设定步数。",
                     "FEEDBACK_LOST": "反馈失稳，请检查方向、增益和采样。",
+                    "ULN_HOLD_TIMEOUT": "按住信号超时，已停止空载试转。请检查连接。",
                     "HEARTBEAT": "上位机通信中断，检查实际位置。",
                 }.get(data, "已停止，请检查参数及连接。")
             )
@@ -653,6 +654,8 @@ class MainWindowController(W.QMainWindow):
         if key == "DONE":
             self.end_record()
             if data == "ULNTEST":
+                if self.motor_dialog:
+                    self.motor_dialog.clear_motion()
                 self.log("已发出 8 步相序并关闭励磁。请核对电机实际转动方向。")
                 return
         self.log(line)

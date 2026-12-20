@@ -124,17 +124,30 @@ def test_gpio_driver(tmp_path):
 
     binary = tmp_path / "motor"
     subprocess.run(
-        [os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
-         "-Itests/mock", "-Ifirmware", "tests/motor_gpio.c", "firmware/motor.c",
-         "-o", binary], cwd=ROOT, check=True,
+        [
+            os.getenv("CC", "cc"),
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Itests/mock",
+            "-Ifirmware",
+            "tests/motor_gpio.c",
+            "firmware/motor.c",
+            "-o",
+            binary,
+        ],
+        cwd=ROOT,
+        check=True,
     )
     subprocess.run([binary], check=True)
 
 
 @pytest.mark.parametrize("steps", [8, -8])
 def test_motor_only(steps):
-    lines = run("VERSI00000", "!e1", f"@ULNTEST {steps}", "!t450", "@PING",
-                "!t450", "!p", "!m")
+    lines = run(
+        "VERSI00000", "!e1", f"@ULNTEST {steps}", "!t450", "@PING", "!t450", "!p", "!m"
+    )
     assert "CAP=ULNTEST" in lines and "STATE=ULNTEST" in lines
     assert "DONE=ULNTEST" in lines and "STATE=LOCKED" in lines
     assert f"OUTPUT=32768,32768,32768,0,{steps}" in lines
@@ -152,7 +165,62 @@ def test_motor_interrupt(interrupt):
 
 
 def test_motor_interlocks():
-    for setup in [frame(DEFAULTS, True), frame(DEFAULTS), arm(), "!e1\n" + frame(DEFAULTS)]:
+    for setup in [
+        frame(DEFAULTS, True),
+        frame(DEFAULTS),
+        arm(),
+        "!e1\n" + frame(DEFAULTS),
+    ]:
         assert "STATE=ULNTEST" not in run(setup, "@ULNTEST 8")
     for arg in ["0", "1", "9", "-1000", "8 1"]:
         assert "STATE=ULNTEST" not in run("@ULNTEST " + arg)
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_continuous_motor(direction):
+    lines = run(
+        "VERSI00000",
+        "!e1",
+        f"@ULNRUN {direction}",
+        *["!t150\n@PING\n@ULNKEEP"] * 10,
+        "!p",
+        "!m",
+        "@STOP",
+        "@ULNKEEP",
+        "!t500",
+        "!p",
+        "!m",
+    )
+    assert "CAP=ULNRUN" in lines and "STATE=ULNRUN" in lines
+    assert lines.count(f"OUTPUT=32768,32768,32768,0,{100 * direction}") == 2
+    assert "MOTOR=1,0" in lines and lines[-1] == "MOTOR=0,0"
+    assert "STATE=LOCKED" in lines
+
+
+@pytest.mark.parametrize(
+    "interrupt", ["!d", "@ULNRUN -1", "@ARM", frame(DEFAULTS), "@ULNTEST 8"]
+)
+def test_continuous_interrupt(interrupt):
+    lines = run("@ULNRUN 1", "!t90", interrupt, "@ULNKEEP", "!t500", "!p", "!m")
+    assert lines[-2].endswith(",6")
+    assert lines[-1] == "MOTOR=0,0"
+
+
+def test_hold_timeout_even_with_normal_heartbeat():
+    lines = run("@ULNRUN 1", "!t200", "@PING", "!t50", "@ULNKEEP", "!t500", "!p", "!m")
+    assert "FAULT=ULN_HOLD_TIMEOUT" in lines and lines[-2].endswith(",16")
+    assert lines[-1] == "MOTOR=0,0"
+    lines = run("@ULNRUN 1", *["!t100\n@ULNKEEP"] * 8, "!m")
+    assert "FAULT=HEARTBEAT" in lines and lines[-1] == "MOTOR=0,0"
+
+
+def test_continuous_interlocks():
+    for setup in [
+        frame(DEFAULTS, True),
+        frame(DEFAULTS),
+        arm(),
+        "!e1\n" + frame(DEFAULTS),
+    ]:
+        assert "STATE=ULNRUN" not in run(setup, "@ULNRUN 1")
+    for arg in ["0", "8", "-8", "1 1"]:
+        assert "STATE=ULNRUN" not in run("@ULNRUN " + arg)

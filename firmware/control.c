@@ -7,9 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum State { LOCKED, MONITOR, READY, APPROACH, COARSE, HOLD, SCAN, SWEEP, FAULT, ULNTEST };
+enum State { LOCKED, MONITOR, READY, APPROACH, COARSE, HOLD, SCAN, SWEEP, FAULT, ULNTEST, ULNRUN };
 static const char *names[] = {"LOCKED", "MONITOR", "READY", "APPROACH", "COARSE",
-                              "HOLD",   "SCAN",    "SWEEP", "FAULT", "ULNTEST"};
+                              "HOLD",   "SCAN",    "SWEEP", "FAULT", "ULNTEST", "ULNRUN"};
+static uint32_t last_hold;
 static enum State state;
 enum {
     RANGE,
@@ -412,11 +413,12 @@ static void run_control(void) {
              c[TARGET] - abs(smooth));
     }
 }
-// Detached motor only. Fixed wiring and a single short burst, independent
-// of microscope settings. No ADC, DAC, bias or autonomous approach here.
-static void test_motor(int steps) {
+// Detached motor only. Fixed wiring, independent of microscope settings.
+// No ADC, DAC, bias or autonomous approach here.
+static void test_motor(int request, bool continuous) {
     static const int pins[4] = {56, 57, 58, 59}; // PD8..PD11
-    if (state != LOCKED || configured || armed || write_failed || abs(steps) != 8) {
+    if (state != LOCKED || configured || armed || write_failed ||
+        abs(request) != (continuous ? 1 : 8)) {
         emit("ERR=ULNTEST_LOCK\r\n");
         return;
     }
@@ -424,15 +426,24 @@ static void test_motor(int steps) {
         stop("MOTOR_PINS");
         return;
     }
-    step_at = heartbeat = now;
-    remaining = abs(steps);
-    step_dir = steps > 0 ? 1 : -1;
-    change(ULNTEST);
+    step_at = heartbeat = last_hold = now;
+    remaining = continuous ? 0 : 8;
+    step_dir = request > 0 ? 1 : -1;
+    change(continuous ? ULNRUN : ULNTEST);
 }
 void control_tick(uint32_t ms) {
     now = ms;
-    if ((armed || state == ULNTEST) && now - heartbeat > 750)
+    if ((armed || state == ULNTEST || state == ULNRUN) && now - heartbeat > 750)
         stop("HEARTBEAT");
+    if (state == ULNRUN) {
+        // Ordinary GUI heartbeats must never sustain a released button.
+        if (now - last_hold >= 250)
+            stop("ULN_HOLD_TIMEOUT");
+        else if (now - step_at >= 15) {
+            step_at = now;
+            motor_step(step_dir);
+        }
+    }
     if (state == ULNTEST && now - step_at >= 100) {
         step_at = now;
         if (remaining) {
@@ -455,6 +466,7 @@ static void command(char *s) {
     if (!strcmp(s, "VERSI00000")) {
         emit("VERSI=H723-STM-1\r\n");
         emit("CAP=ULNTEST\r\n");
+        emit("CAP=ULNRUN\r\n");
         return;
     }
     if (!strcmp(s, "@STATUS")) {
@@ -469,12 +481,21 @@ static void command(char *s) {
         stop(NULL);
         return;
     }
-    if (state == ULNTEST) {
+    if (!strcmp(s, "@ULNKEEP")) {
+        if (state == ULNRUN)
+            last_hold = now;
+        return;
+    }
+    if (state == ULNTEST || state == ULNRUN) {
         stop("ULNTEST_BUSY");
         return;
     }
     if (!strncmp(s, "@ULNTEST ", 9) && parse_values(s + 8, a, 1)) {
-        test_motor(a[0]);
+        test_motor(a[0], false);
+        return;
+    }
+    if (!strncmp(s, "@ULNRUN ", 8) && parse_values(s + 7, a, 1)) {
+        test_motor(a[0], true);
         return;
     }
     if (!strncmp(s, "@MON ", 5)) {
