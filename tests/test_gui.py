@@ -163,3 +163,99 @@ def test_detached_motor(monkeypatch, tmp_path):
     finally:
         w.close()
         app.processEvents()
+
+
+def test_late_locked_before_config(monkeypatch, tmp_path):
+    """A pending @STATUS reply can arrive only after the Yes dialog closes."""
+    monkeypatch.setattr(gui, "BASE", tmp_path)
+    monkeypatch.setattr(settings, "PREFS", tmp_path / "no-prefs")
+    monkeypatch.setattr(gui, "comports", list)
+    monkeypatch.setattr(W.QMessageBox, "question", lambda *args: W.QMessageBox.Yes)
+    app = W.QApplication.instance() or W.QApplication([])
+    w = gui.MainWindowController()
+    w.timer.stop()
+    w.port = Sim()
+    w.valid = True
+    w.sync("LOCKED")
+    try:
+        w.write(b"@STATUS\r\n")
+        w.arm.click()
+        for _ in range(8):
+            w.poll()
+        assert w.state == "READY"
+        assert w.telemetry and not w.telemetry.closed
+        assert w.ui.pushButton_approach.isEnabled()
+    finally:
+        w.close()
+        app.processEvents()
+
+
+def test_config_cancellation(monkeypatch, tmp_path):
+    monkeypatch.setattr(gui, "BASE", tmp_path)
+    monkeypatch.setattr(settings, "PREFS", tmp_path / "no-prefs")
+    monkeypatch.setattr(gui, "comports", list)
+    monkeypatch.setattr(W.QMessageBox, "question", lambda *args: W.QMessageBox.Yes)
+    app = W.QApplication.instance() or W.QApplication([])
+    w = gui.MainWindowController()
+    w.timer.stop()
+    w.port = SimpleNamespace(close=lambda: None)
+    w.valid = True
+    sent = []
+    monkeypatch.setattr(w, "write", sent.append)
+    try:
+        for reason in ("stop", "fault", "timeout", "lock", "early_ack"):
+            w.handle("STATE=LOCKED")
+            w.arm.click()
+            assert w.state == "SYNCING"
+            w.handle("STATE=LOCKED")
+            w.handle("VERSI=" + gui.VERSION)
+            if reason != "early_ack":
+                w.handle("STATE=MONITOR")
+                assert w.state == "WAIT_CONFIG"
+            if reason == "stop":
+                w.stop_button.click()
+            if reason == "fault":
+                w.handle("FAULT=ADC_FRAME")
+            if reason == "timeout":
+                w.config_deadline = 0
+            if reason == "lock":
+                w.handle("STATE=LOCKED")
+            w.handle("CONFIG=OK")
+            assert w.state in ("STOPPING", "FAULT")
+            assert not w.ui.pushButton_approach.isEnabled()
+            assert b"@ARM\r\n" not in sent
+        w.handle("STATE=LOCKED")
+        w.arm.click()
+        for line in ("VERSI=" + gui.VERSION, "STATE=MONITOR", "CONFIG=OK"):
+            w.handle(line)
+        assert w.state == "ARMING" and not w.ui.pushButton_approach.isEnabled()
+        w.config_deadline = 0
+        w.handle("STATE=READY")
+        assert w.state == "STOPPING" and sent[-1] == b"@STOP\r\n"
+        assert not w.ui.pushButton_approach.isEnabled()
+    finally:
+        w.close()
+        app.processEvents()
+
+
+def test_unsafe_input_keeps_approach_disabled(monkeypatch, tmp_path):
+    monkeypatch.setattr(gui, "BASE", tmp_path)
+    monkeypatch.setattr(settings, "PREFS", tmp_path / "no-prefs")
+    monkeypatch.setattr(gui, "comports", list)
+    monkeypatch.setattr(W.QMessageBox, "question", lambda *args: W.QMessageBox.Yes)
+    app = W.QApplication.instance() or W.QApplication([])
+    w = gui.MainWindowController()
+    w.timer.stop()
+    w.port = Sim()
+    w.valid = True
+    w.sync("LOCKED")
+    try:
+        w.write(b"!r40993\n")
+        w.arm.click()
+        for _ in range(8):
+            w.poll()
+            assert not w.ui.pushButton_approach.isEnabled()
+        assert w.state == "FAULT" and "UNSAFE_INPUT" in w.ui.textBrowser.toPlainText()
+    finally:
+        w.close()
+        app.processEvents()

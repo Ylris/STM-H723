@@ -12,13 +12,13 @@ import numpy as np
 # PyQt5 may report question marks for non-ASCII installation paths on macOS.
 import PyQt5
 from CommandSend import CommandSendHandle
+from motor_test import MotorTest
 from protocol import SPANS, VERSION, Scan, directory, frame
 from PyQt5 import QtCore as C
 from PyQt5 import QtGui as G
 from PyQt5 import QtWidgets as W
 from serial import Serial, SerialException
 from serial.tools.list_ports import comports
-from motor_test import MotorTest
 from settings import Settings
 from UI import Ui_MainWindow
 
@@ -32,11 +32,14 @@ class MainWindowController(W.QMainWindow):
         super().__init__()
         self.ui = u = Ui_MainWindow()
         u.setupUi(self)
-        self.setWindowTitle("OpenSTM   /   STM32H723   ·   整机联调")
+        self.setWindowTitle("OpenSTM   /   STM32H723   ·   整机联调 (握手修正版)")
         self.port = None
         self.state = "OFFLINE"
         self.rx = bytearray()
-        self.valid = self.wait_arm = False
+        self.valid = False
+        self.config_from = None
+        self.config_deadline = 0
+        self.monitor_only = True
         self.can_test_motor = self.can_run_motor = False
         self.motor_dialog = None
         self.active = None
@@ -362,13 +365,13 @@ class MainWindowController(W.QMainWindow):
         self.connect_action.setText("断开" if self.port else "连接")
         u.pushButton_UART_Refresh.setEnabled(not self.port)
         u.comboBox_UART_Port.setEnabled(not self.port)
-        self.monitor.setEnabled(locked and not self.wait_arm)
-        self.arm.setEnabled(locked and not self.wait_arm)
+        self.monitor.setEnabled(locked)
+        self.arm.setEnabled(locked)
         self.settings.motor_test.setEnabled(
-            self.can_test_motor and state == "LOCKED" and locked and not self.wait_arm
+            self.can_test_motor and state == "LOCKED" and locked
         )
         for w in [self.settings.page, *self.inputs]:
-            w.setEnabled((locked or not self.port) and not self.wait_arm)
+            w.setEnabled(locked or not self.port)
         u.label_approach_status.setText(state)
         u.tab_3.setEnabled(ready)
         u.pushButton_approach.setEnabled(ready)
@@ -450,7 +453,6 @@ class MainWindowController(W.QMainWindow):
     def stop(self):
         if self.motor_dialog:
             self.motor_dialog.clear_motion()
-        self.wait_arm = False
         self.send("@STOP")
         if self.port:
             self.sync("STOPPING")
@@ -470,7 +472,7 @@ class MainWindowController(W.QMainWindow):
             f.close()
 
     def disconnect(self, reason=""):
-        self.wait_arm = self.valid = False
+        self.valid = False
         self.can_test_motor = self.can_run_motor = False
         if self.port:
             try:
@@ -489,6 +491,9 @@ class MainWindowController(W.QMainWindow):
         event.accept()
 
     def configure(self, monitor):
+        origin, port = self.state, self.port
+        if not self.valid or origin not in ("LOCKED", "MONITOR", "FAULT"):
+            return
         try:
             cfg = self.settings.values()
         except ValueError as e:
@@ -513,7 +518,8 @@ class MainWindowController(W.QMainWindow):
                 != W.QMessageBox.Yes
             ):
                 return
-        if not self.valid:
+        if not self.valid or self.port is not port or self.state != origin:
+            self.log("确认期间连接或状态变化，取消本次配置。")
             return
         try:
             self.end_record()
@@ -527,23 +533,42 @@ class MainWindowController(W.QMainWindow):
         self.history.clear()
         self.codes.clear()
         self.cfg = cfg
-        self.wait_arm = not monitor
-        self.sync("CONFIGURING")
-        self.send(frame(cfg, monitor))
+        # CDC replies are ordered. The version echo separates old @STATUS
+        # replies from the new request without discarding faults or stop events.
+        self.monitor_only = monitor
+        self.config_from = origin
+        self.config_deadline = time.monotonic() + 1.5
+        self.sync("SYNCING")
+        self.send("VERSI00000")
+
+    def configuring(self):
+        return self.state in ("SYNCING", "CONFIGURING", "WAIT_CONFIG", "ARMING")
+
+    def check_config_timeout(self):
+        if self.configuring() and time.monotonic() >= self.config_deadline:
+            self.log(f"{self.state} 等待主控确认超时，已请求停止，请核实实际输出。")
+            self.stop()
 
     def poll(self):
         if not self.port:
             return
         try:
             t = time.monotonic()
+            self.check_config_timeout()
+            if not self.port:
+                return
             if self.valid and t - self.last_ping > 0.18:
                 self.last_ping = t
-                self.write(b"@PING\r\n@STATUS\r\n")
+                self.write(
+                    b"@PING\r\n" if self.configuring() else b"@PING\r\n@STATUS\r\n"
+                )
             self.rx.extend(self.port.read(65536))
             while b"\n" in self.rx:
                 data, _, self.rx = self.rx.partition(b"\n")
                 self.handle(data.decode("ascii").strip())
                 self.last_rx = t
+                if not self.port:
+                    return
             if len(self.rx) > 512 or t - self.last_rx > 2:
                 raise ValueError("通信超时或帧损坏")
             if t - self.last_plot > 0.095:
@@ -553,14 +578,24 @@ class MainWindowController(W.QMainWindow):
             self.disconnect(str(e))
 
     def handle(self, line):
-        key, sep, data = line.partition("=")
+        key, _, data = line.partition("=")
         u = self.ui
+        self.check_config_timeout()
         if key == "VERSI":
             if data != VERSION:
                 raise ValueError("固件不匹配 " + data)
+            if self.valid and self.state == "SYNCING":
+                self.sync("CONFIGURING")
+                self.log(
+                    "发送采集监视配置"
+                    if self.monitor_only
+                    else "发送输出配置，等待主控确认"
+                )
+                self.send(frame(self.cfg, self.monitor_only))
+                return
             self.valid = True
             self.log(line)
-            self.send("@STOP")
+            self.stop()
             return
         if not self.valid:
             return
@@ -574,10 +609,26 @@ class MainWindowController(W.QMainWindow):
         if key == "STATE":
             if data == self.state:
                 return
-            if data == "MONITOR" and self.wait_arm:
+            if self.state == "STOPPING" and data not in ("LOCKED", "FAULT"):
                 return
+            if self.configuring():
+                if (
+                    self.state == "SYNCING"
+                    and data == self.config_from
+                    and data != "FAULT"
+                ):
+                    return
+                if self.state == "CONFIGURING" and data == "MONITOR":
+                    if not self.monitor_only:
+                        self.sync("WAIT_CONFIG")
+                        return
+                elif self.state == "ARMING" and data == "READY":
+                    self.log("主控已确认输出启用")
+                elif data != "FAULT":
+                    self.log(f"配置期间收到意外状态 {data}，取消配置并请求停止。")
+                    self.stop()
+                    return
             if data in ("LOCKED", "FAULT"):
-                self.wait_arm = False
                 self.end_record()
             self.sync(data)
             self.log(line)
@@ -585,14 +636,21 @@ class MainWindowController(W.QMainWindow):
                 u.radioButton_lineCC.setChecked(True)
                 u.radioButton_scan_cc.setChecked(True)
             return
-        if key == "CONFIG" and data == "OK" and self.wait_arm:
-            self.wait_arm = False
-            self.send("@ARM")
+        if key == "CONFIG":
+            if data == "OK" and self.state == "WAIT_CONFIG" and not self.monitor_only:
+                self.log("CONFIG=OK，发送 @ARM，等待 READY")
+                self.sync("ARMING")
+                self.send("@ARM")
+            elif self.configuring():
+                self.log("配置回执顺序异常，已取消。")
+                self.stop()
             return
         if key in ("ERR", "FAULT"):
             self.log(line)
             self.log(
                 {
+                    "CONTACT_AT_PARK": "退针位置电流已达目标，先核对间隙及电流基线。",
+                    "UNSAFE_INPUT": "启用前电流越限或 ADC 饱和，未启用输出。",
                     "ADC_REGISTER": "检查模拟电源、隔离侧 3.3 V 和 ADC 片选、回读引脚。",
                     "ADC_FRAME": "检查 ADC 配置、供电和 SPI 返回帧。",
                     "CONFIG": "检查目标电流、量程、过流阈值、跨阻与限位。",
@@ -605,7 +663,6 @@ class MainWindowController(W.QMainWindow):
                     "HEARTBEAT": "上位机通信中断，检查实际位置。",
                 }.get(data, "已停止，请检查参数及连接。")
             )
-            self.wait_arm = False
             self.end_record()
             if key == "ERR":
                 self.stop()
@@ -613,7 +670,9 @@ class MainWindowController(W.QMainWindow):
                 self.sync("FAULT")
             return
         if key == "LIVE":
-            ms, raw, pa, smooth, z, err = map(int, data.split(","))
+            if self.configuring() or self.state == "STOPPING":
+                return
+            _ms, raw, pa, smooth, z, err = map(int, data.split(","))
             if self.telemetry:
                 self.telemetry.write(self.state + "," + data + "\n")
             self.history.append((smooth, err, z))
@@ -645,7 +704,7 @@ class MainWindowController(W.QMainWindow):
                 self.active.feed(key, data)
             return
         if key == "CURVE" and self.logfile:
-            ms, z, b, adc, pa = map(int, data.split(","))
+            _ms, z, b, _adc, pa = map(int, data.split(","))
             self.curves.append((z if self.curve_ch == 3 else b * 5000 / 4096, pa))
             self.logfile.write(data + "\n")
             u.lcdNumber_curve_test_di.display(z)
