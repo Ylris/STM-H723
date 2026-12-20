@@ -36,6 +36,7 @@ class MainWindowController(W.QMainWindow):
         self.state = "OFFLINE"
         self.rx = bytearray()
         self.valid = self.wait_arm = False
+        self.can_test_motor = False
         self.active = None
         self.last = None
         self.logfile = None
@@ -48,6 +49,7 @@ class MainWindowController(W.QMainWindow):
         self.commands = CommandSendHandle(self)
         self.layout_form()
         self.settings = Settings(u)
+        self.settings.motor_test.clicked.connect(self.test_motor)
         self.refresh()
         self.sync("OFFLINE")
         self.timer = C.QTimer(self)
@@ -360,6 +362,9 @@ class MainWindowController(W.QMainWindow):
         u.comboBox_UART_Port.setEnabled(not self.port)
         self.monitor.setEnabled(locked and not self.wait_arm)
         self.arm.setEnabled(locked and not self.wait_arm)
+        self.settings.motor_test.setEnabled(
+            self.can_test_motor and state == "LOCKED" and locked and not self.wait_arm
+        )
         for w in [self.settings.page, *self.inputs]:
             w.setEnabled((locked or not self.port) and not self.wait_arm)
         u.label_approach_status.setText(state)
@@ -370,6 +375,31 @@ class MainWindowController(W.QMainWindow):
             w.setEnabled(ready)
         for w in (u.pushButton_scan_begin, u.pushButton_scan_Tbegin):
             w.setEnabled(live and not self.active)
+
+    def test_motor(self):
+        if not self.can_test_motor or self.state != "LOCKED":
+            return
+        port = self.port
+        dialog = W.QMessageBox(self)
+        dialog.setIcon(W.QMessageBox.Warning)
+        dialog.setWindowTitle("仅限脱离机构的 5 V 电机")
+        dialog.setText("确认电机已与进针机构脱开，模拟板与偏置已断电？")
+        dialog.setInformativeText(
+            "固定用 PD8～PD11 经同相光耦接 IN1～IN4，独立 5 V 供电。\n"
+            "此测试独立于右侧参数，无电流保护。按下即走 8 整步，每步 100 ms，"
+            "随后断励磁。正反仅指相序。Esc 可停止。"
+        )
+        forward = dialog.addButton("正序 8 步", W.QMessageBox.ActionRole)
+        reverse = dialog.addButton("反序 8 步", W.QMessageBox.ActionRole)
+        dialog.setDefaultButton(dialog.addButton(W.QMessageBox.Cancel))
+        dialog.exec_()
+        clicked = dialog.clickedButton()
+        if clicked not in (forward, reverse):
+            return
+        if self.state != "LOCKED" or self.port is not port or not self.can_test_motor:
+            return
+        self.sync("STARTING")
+        self.send("@ULNTEST 8" if clicked is forward else "@ULNTEST -8")
 
     def refresh(self):
         p = self.ui.comboBox_UART_Port
@@ -444,6 +474,7 @@ class MainWindowController(W.QMainWindow):
 
     def disconnect(self, reason=""):
         self.wait_arm = self.valid = False
+        self.can_test_motor = False
         if self.port:
             try:
                 if self.state != "CONNECTING":
@@ -536,6 +567,10 @@ class MainWindowController(W.QMainWindow):
             return
         if not self.valid:
             return
+        if key == "CAP" and data == "ULNTEST":
+            self.can_test_motor = True
+            self.sync(self.state)
+            return
         if key == "STATE":
             if data == self.state:
                 return
@@ -617,6 +652,9 @@ class MainWindowController(W.QMainWindow):
             return
         if key == "DONE":
             self.end_record()
+            if data == "ULNTEST":
+                self.log("已发出 8 步相序并关闭励磁。请核对电机实际转动方向。")
+                return
         self.log(line)
 
     def plot(self):

@@ -7,11 +7,21 @@ static int p[4], type, phase;
 static void out(int i, int high) {
     HAL_GPIO_WritePin(port[p[i] / 16], 1u << (p[i] % 16), high ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
-void motor_off(void) {
-    if (type == 1) {
-        for (int i = 0; i < 4; i++)
-            out(i, 0);
+// Update all four IN pins together on the PD8..PD11 harness. A remapped
+// harness may span GPIO banks, so build one set/reset word per bank.
+static void coils(unsigned mask) {
+    uint32_t bsrr[7] = {0};
+    for (int i = 0; i < 4; i++) {
+        unsigned shift = (mask & (1u << i)) ? 0u : 16u;
+        bsrr[p[i] / 16] |= 1u << (shift + p[i] % 16);
     }
+    for (int bank = 0; bank < 7; bank++)
+        if (bsrr[bank])
+            port[bank]->BSRR = bsrr[bank];
+}
+void motor_off(void) {
+    if (type == 1)
+        coils(0);
     if (type >= 2) {
         out(0, 0);
         out(2, type == 2);
@@ -23,6 +33,8 @@ bool motor_prepare(int driver, const int pins[4]) {
     type = 0;
     if (!driver)
         return true;
+    if (driver < 1 || driver > 3)
+        return false;
     int n = driver == 1 ? 4 : 3;
     for (int i = 0; i < n; i++) {
         int id = pins[i];
@@ -55,12 +67,15 @@ static void guard_us(unsigned us) {
     }
 }
 void motor_step(int direction) {
+    if (direction != 1 && direction != -1) {
+        motor_off();
+        return;
+    }
     if (type == 1) {
         // 28BYJ-48 + ULN2003 two-phase full steps in physical IN1..IN4 order.
         static const int patterns[] = {3, 6, 12, 9};
         phase = (phase + direction + 4) % 4;
-        for (int i = 0; i < 4; i++)
-            out(i, patterns[phase] & (1 << i));
+        coils(patterns[phase]);
     } else if (type >= 2) {
         out(1, direction > 0);
         out(2, type == 3);

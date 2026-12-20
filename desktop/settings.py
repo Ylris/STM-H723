@@ -106,6 +106,9 @@ class Settings:
             button = W.QPushButton(text)
             button.clicked.connect(fn)
             bar.addWidget(button)
+        self.motor_test = W.QPushButton("ULN2003 空载试转…")
+        self.motor_test.setToolTip("需支持试转的新固件和 LOCKED 状态。固定使用 PD8～PD11。")
+        bar.addWidget(self.motor_test)
         self.preset(50)
         self.apply(DEFAULTS)
         if PREFS.exists():

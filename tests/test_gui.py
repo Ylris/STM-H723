@@ -95,3 +95,55 @@ def test_gui(monkeypatch, tmp_path):
     finally:
         w.close()
         app.processEvents()
+
+
+def test_detached_motor(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "PREFS", tmp_path / "no-prefs")
+    monkeypatch.setattr(gui, "Serial", Sim)
+    monkeypatch.setattr(
+        gui, "comports", lambda: [SimpleNamespace(vid=0x483, pid=0x5740, device="SIM")]
+    )
+    app = W.QApplication.instance() or W.QApplication([])
+    w = gui.MainWindowController()
+    w.show()
+    button = w.settings.motor_test
+
+    def choose(index):
+        def click():
+            dialog = app.activeModalWidget()
+            if index is None:
+                dialog.reject()
+            else:
+                [b for b in dialog.buttons()
+                 if dialog.buttonRole(b) == W.QMessageBox.ActionRole][index].click()
+        gui.C.QTimer.singleShot(30, click)
+        button.click()
+
+    try:
+        w.valid = True
+        w.sync("LOCKED")  # old firmware without CAP
+        assert not button.isEnabled()
+        w.valid = False
+        w.connect_action.click()
+        QtTest.QTest.qWait(150)
+        assert w.state == "LOCKED" and button.isEnabled()
+        choose(None)
+        assert w.state == "LOCKED"
+        for index in (0, 1):
+            choose(index)
+            QtTest.QTest.qWait(150)
+            assert w.state == "ULNTEST" and not w.arm.isEnabled()
+            assert not button.isEnabled() and not w.monitor.isEnabled()
+            if index:
+                w.stop_button.click()
+            for _ in range(120):
+                QtTest.QTest.qWait(16)
+                if w.state == "LOCKED":
+                    break
+            assert w.state == "LOCKED"
+        assert w.ui.textBrowser.toPlainText().count("已发出 8 步") == 1
+        w.disconnect()
+        assert not w.can_test_motor and not button.isEnabled()
+    finally:
+        w.close()
+        app.processEvents()

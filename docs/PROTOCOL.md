@@ -5,6 +5,7 @@ USB CDC 0483:5740，115200 8N1。ASCII，逐行 CR/LF，支持拆包。唯一可
 | 上位机命令 | 行为 |
 |---|---|
 | VERSI00000、@STATUS | 回报版本、状态 |
+| @ULNTEST 8 或 @ULNTEST -8 | 仅支持 CAP=ULNTEST 的固件，从 LOCKED 启动脱离机构的电机试转 |
 | @MON + 参数 | 设置并读回 ADC 量程及量程标记开关。仅监视 |
 | @CFG + 参数 | 校验参数、准备采集，成功回 CONFIG=OK |
 | @ARM | 配置确认后 2 秒内有效，重新检查输入并启用 DAC |
@@ -16,6 +17,8 @@ USB CDC 0483:5740，115200 8N1。ASCII，逐行 CR/LF，支持拆包。唯一可
 | @SWEEP 通道 终码 步长 延时 | 通道 3 或 5，从当前值逐步扫描。回 CURVE=ms,z,bias_code,adc,pA |
 | SCXBE、SCXEN、SCYBE、SCYEN、SCINC、SCDLY、SCCMO | 逐一发送 5 字符命令和 5 位十进制值。坐标含两端，延时单位 ms，模式 0 恒高、1 恒流 |
 | SCREG00001、SCREG00002、SCREG00000 | 按已设置的矩形执行线扫或面扫，线扫固定一个轴。0 停止 |
+
+新固件在版本行后声明 CAP=ULNTEST。旧固件缺少此行时，上位机禁用空载试转。试转固定 PD8～PD11、双相整步，正反仅指相序。进入 ULNTEST 后每隔 100 ms 换相一次，共 8 步，末相保持 100 ms 后断励磁，返回 LOCKED 和 DONE=ULNTEST。停止命令、USB 复位、心跳超时（超过 750 ms）或冲突控制命令会中止试转。无 ADC 采样或 DAC 操作，必须物理脱开进针机构并断开模拟供电。整机下使用 @JOG 和自动进针的原有保护。
 
 @CFG 和 @MON 后依次为空格分隔的整数。顺序与 desktop/protocol.py 的 DEFAULTS 一致。
 

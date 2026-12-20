@@ -7,9 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum State { LOCKED, MONITOR, READY, APPROACH, COARSE, HOLD, SCAN, SWEEP, FAULT };
+enum State { LOCKED, MONITOR, READY, APPROACH, COARSE, HOLD, SCAN, SWEEP, FAULT, ULNTEST };
 static const char *names[] = {"LOCKED", "MONITOR", "READY", "APPROACH", "COARSE",
-                              "HOLD",   "SCAN",    "SWEEP", "FAULT"};
+                              "HOLD",   "SCAN",    "SWEEP", "FAULT", "ULNTEST"};
 static enum State state;
 enum {
     RANGE,
@@ -412,10 +412,37 @@ static void run_control(void) {
              c[TARGET] - abs(smooth));
     }
 }
+// Detached motor only. Fixed wiring and a single short burst, independent
+// of microscope settings. No ADC, DAC, bias or autonomous approach here.
+static void test_motor(int steps) {
+    static const int pins[4] = {56, 57, 58, 59}; // PD8..PD11
+    if (state != LOCKED || configured || armed || write_failed || abs(steps) != 8) {
+        emit("ERR=ULNTEST_LOCK\r\n");
+        return;
+    }
+    if (!motor_prepare(1, pins)) {
+        stop("MOTOR_PINS");
+        return;
+    }
+    step_at = heartbeat = now;
+    remaining = abs(steps);
+    step_dir = steps > 0 ? 1 : -1;
+    change(ULNTEST);
+}
 void control_tick(uint32_t ms) {
     now = ms;
-    if (armed && now - heartbeat > 750)
+    if ((armed || state == ULNTEST) && now - heartbeat > 750)
         stop("HEARTBEAT");
+    if (state == ULNTEST && now - step_at >= 100) {
+        step_at = now;
+        if (remaining) {
+            motor_step(step_dir);
+            remaining--;
+        } else {
+            stop(NULL);
+            emit("DONE=ULNTEST\r\n");
+        }
+    }
     if ((state == MONITOR || armed) && now != last_sample) {
         last_sample = now;
         run_control();
@@ -427,6 +454,7 @@ static void command(char *s) {
     int a[4];
     if (!strcmp(s, "VERSI00000")) {
         emit("VERSI=H723-STM-1\r\n");
+        emit("CAP=ULNTEST\r\n");
         return;
     }
     if (!strcmp(s, "@STATUS")) {
@@ -439,6 +467,14 @@ static void command(char *s) {
     }
     if (!strcmp(s, "@STOP") || !strcmp(s, "SCREG00000") || !strcmp(s, "APPRE00000")) {
         stop(NULL);
+        return;
+    }
+    if (state == ULNTEST) {
+        stop("ULNTEST_BUSY");
+        return;
+    }
+    if (!strncmp(s, "@ULNTEST ", 9) && parse_values(s + 8, a, 1)) {
+        test_motor(a[0]);
         return;
     }
     if (!strncmp(s, "@MON ", 5)) {

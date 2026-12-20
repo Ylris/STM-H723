@@ -117,3 +117,42 @@ def test_incomplete_packet(tmp_path):
     with pytest.raises(ValueError):
         scan.finish(True)
     assert not list(tmp_path.glob("*.tif"))
+
+
+def test_gpio_driver(tmp_path):
+    import os
+
+    binary = tmp_path / "motor"
+    subprocess.run(
+        [os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+         "-Itests/mock", "-Ifirmware", "tests/motor_gpio.c", "firmware/motor.c",
+         "-o", binary], cwd=ROOT, check=True,
+    )
+    subprocess.run([binary], check=True)
+
+
+@pytest.mark.parametrize("steps", [8, -8])
+def test_motor_only(steps):
+    lines = run("VERSI00000", "!e1", f"@ULNTEST {steps}", "!t450", "@PING",
+                "!t450", "!p", "!m")
+    assert "CAP=ULNTEST" in lines and "STATE=ULNTEST" in lines
+    assert "DONE=ULNTEST" in lines and "STATE=LOCKED" in lines
+    assert f"OUTPUT=32768,32768,32768,0,{steps}" in lines
+    assert lines[-1] == "MOTOR=0,0"  # coils off, no analog calls
+
+
+@pytest.mark.parametrize("interrupt", ["@STOP", "!d", "!t800", "@ARM", frame(DEFAULTS)])
+def test_motor_interrupt(interrupt):
+    lines = run("@ULNTEST 8", "!t220", interrupt, "!t1200", "!p", "!m")
+    assert "DONE=ULNTEST" not in lines
+    assert lines[-1] == "MOTOR=0,0"
+    assert lines[-2].endswith(",7" if interrupt == "!t800" else ",2")
+    if interrupt == "!t800":
+        assert "FAULT=HEARTBEAT" in lines
+
+
+def test_motor_interlocks():
+    for setup in [frame(DEFAULTS, True), frame(DEFAULTS), arm(), "!e1\n" + frame(DEFAULTS)]:
+        assert "STATE=ULNTEST" not in run(setup, "@ULNTEST 8")
+    for arg in ["0", "1", "9", "-1000", "8 1"]:
+        assert "STATE=ULNTEST" not in run("@ULNTEST " + arg)
