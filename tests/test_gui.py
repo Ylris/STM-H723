@@ -413,3 +413,29 @@ def test_monitor_filter(monkeypatch, tmp_path):
     finally:
         w.close()
         app.processEvents()
+
+
+def test_fast_selection(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "PREFS", tmp_path / "no-prefs")
+    monkeypatch.setattr(gui, "comports", list)
+    monkeypatch.setattr(W.QMessageBox, "question", lambda *args: W.QMessageBox.Yes)
+    app = W.QApplication.instance() or W.QApplication([])
+    w = gui.MainWindowController()
+    w.timer.stop()
+    w.valid = True
+    w.can_zero = w.can_fast = True
+    w.cfg = w.settings.values()
+    w.sync("LOCKED")
+    w.settings.z_direction.setCurrentIndex(2)
+    sent = []
+    monkeypatch.setattr(w, "send", sent.append)
+    w.settings.fast_span.setValue(90)
+    w.settings.fast_step.setValue(10)
+    w.sync("READY")
+    w.zeroed = True
+    w.auto_approach()
+    assert sent == ["@ZFAST 10 90 0"]
+    w.sync("FAULT")
+    assert w.settings.fast_span.value() == 0
+    w.close()
+    app.processEvents()

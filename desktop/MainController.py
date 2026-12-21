@@ -35,7 +35,7 @@ class MainWindowController(W.QMainWindow):
         super().__init__()
         self.ui = u = Ui_MainWindow()
         u.setupUi(self)
-        self.setWindowTitle("OpenSTM   /   STM32H723   ·   整机联调 (主控采零版)")
+        self.setWindowTitle("OpenSTM   /   STM32H723   ·   整机联调 (分段进针版)")
         self.port = None
         self.state = "OFFLINE"
         self.rx = bytearray()
@@ -56,7 +56,7 @@ class MainWindowController(W.QMainWindow):
         self.codes = deque(maxlen=40)
         self.last_plot = self.last_ping = self.last_rx = 0
         self.commands = CommandSendHandle(self)
-        self.can_zero = self.zeroed = False
+        self.can_fast = self.can_zero = self.zeroed = False
         self.can_raw = False
         self.fast_file = None
         self.filter_view = FilterView(self)
@@ -342,7 +342,11 @@ class MainWindowController(W.QMainWindow):
             cmd = "@ZERO"
         else:
             motor = self.settings.auto_motor.isChecked() and self.cfg["driver"]
+            span = self.settings.fast_span.value()
+            step = self.settings.fast_step.value()
             text = "Z 每次仅走 1 码，停稳后用两个 20 ms 窗口判断。\n"
+            if span:
+                text = f"确认从退针码起的前 {span} 码已实测有间隙，允许每次最多走 {step} 码？\n达到目标的 25% 或走完初段后切回 1 码。电流不能预判距离。\n"
             if motor:
                 text += f"允许到端点后退针并粗进，预算 {self.cfg['budget']} 步。已实测有效退针量覆盖电机最坏单步位移和余量？"
                 cmd = "@AUTOCOARSE"
@@ -351,6 +355,8 @@ class MainWindowController(W.QMainWindow):
                     "仅使用 Z，电机不会自动推进。确认端点、方向和机械余量，开始进针？"
                 )
                 cmd = "APPRE00001"
+            if span:
+                cmd = f"@ZFAST {step} {span} {int(bool(motor))}"
         if (
             W.QMessageBox.question(
                 self,
@@ -409,6 +415,7 @@ class MainWindowController(W.QMainWindow):
         self.state = state
         if state in ("LOCKED", "OFFLINE", "FAULT"):
             self.settings.auto_motor.setChecked(False)
+            self.settings.fast_span.setValue(0)
             self.reading.setText("  未采集")
         self.status.setText("   H723   /   " + state)
         u = self.ui
@@ -564,7 +571,7 @@ class MainWindowController(W.QMainWindow):
             f.close()
 
     def disconnect(self, reason=""):
-        self.can_zero = self.zeroed = False
+        self.can_fast = self.can_zero = self.zeroed = False
         self.can_raw = False
         self.valid = False
         self.can_test_motor = self.can_run_motor = False
@@ -594,6 +601,16 @@ class MainWindowController(W.QMainWindow):
             self.log(str(e))
             return
         if not monitor:
+            span = self.settings.fast_span.value()
+            step = self.settings.fast_step.value()
+            if span and (
+                not self.can_fast or not step <= span < abs(cfg["park"] - cfg["end"])
+            ):
+                self.log(
+                    "未启用。快进段需新版固件，且快步 ≤ 快进段 < Z 总跨度。设为 0 可关闭。"
+                )
+                self.ui.tabWidget.setCurrentIndex(4)
+                return
             direction = self.settings.z_direction.currentIndex()
             if not direction or (direction == 1) != (cfg["park"] > cfg["end"]):
                 self.log(
@@ -736,6 +753,20 @@ class MainWindowController(W.QMainWindow):
             return
         if not self.valid:
             return
+        if key == "CAP" and data == "ZFAST1":
+            self.can_fast = True
+            return
+        if key == "FINE":
+            self.log(
+                "已切回 1 码精进，"
+                + (
+                    "电流达到目标的 25%"
+                    if data.startswith("CURRENT")
+                    else "到达快进段终点"
+                )
+                + "。"
+            )
+            return
         if key == "CAP" and data == "SAFEZ1":
             self.can_zero = True
             return
@@ -839,6 +870,7 @@ class MainWindowController(W.QMainWindow):
             self.log(line)
             self.log(
                 {
+                    "FAST_RANGE": "快进参数超出允许范围，已请求停止。",
                     "ZERO_LEVEL": "采零期间电流过大，检查间隙、TIA 和偏置。",
                     "ZERO_NOISE": "零点偏移或波动过大，不能用于进针。",
                     "ZERO_REQUIRED": "请在已确认的退针位置重新执行主控采零。",

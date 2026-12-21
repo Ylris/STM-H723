@@ -53,6 +53,7 @@ static int cc;
 // One fresh window after settling, never a pipeline of outstanding moves.
 enum { WINDOW = 20, BASE_SAMPLES = 3000, SETTLE = 10, MOTOR_SETTLE = 100 };
 static struct {
+    int fast_span, fast_step;
     int samples[WINDOW], index, count, first, windows, sign;
     int64_t sum;
     uint32_t since, delay, last, calibrated;
@@ -442,6 +443,13 @@ static bool current_window(void) {
         return false;
     }
     if (state == APPROACH || state == COARSE) {
+        // Any elevated sliding sample cancels fast travel for this approach.
+        if (detect.fast_span && 4 * abs(smooth) >= c[TARGET]) {
+            detect.fast_span = 0;
+            emit("FINE=CURRENT,%d,%d\r\n", z, smooth);
+            if (!armed)
+                return false;
+        }
         if (abs(smooth) >= c[TARGET])
             detect.crossed = true;
         if (z == c[PARK] && abs(smooth) >= c[TARGET] / 2) {
@@ -484,7 +492,24 @@ static void approach_decision(void) {
             stop("APPROACH_LIMIT");
         return;
     }
-    if (move(3, z + mode_sign()))
+    // Only the explicitly verified initial section can use larger increments.
+    // Reaching its boundary permanently consumes it, including after a motor step.
+    int advance = 1;
+    if (detect.fast_span) {
+        int left = detect.fast_span - abs(z - c[PARK]);
+        if (left <= 0) {
+            stop("FAST_RANGE");
+            return;
+        }
+        advance = left < detect.fast_step ? left : detect.fast_step;
+        if (advance == left) {
+            detect.fast_span = 0;
+            emit("FINE=BOUNDARY,%d\r\n", z + mode_sign() * advance);
+            if (!armed)
+                return;
+        }
+    }
+    if (move(3, z + mode_sign() * advance))
         stationary(c[INTERVAL] > SETTLE ? (unsigned)c[INTERVAL] : SETTLE);
 }
 
@@ -627,6 +652,7 @@ static void command(char *s) {
     if (!strcmp(s, "VERSI00000")) {
         emit("VERSI=H723-STM-1\r\n");
         emit("CAP=ULNTEST\r\n");
+        emit("CAP=ZFAST1\r\n");
         emit("CAP=SAFEZ1\r\n");
         emit("CAP=RAW1K\r\n");
         emit("CAP=ULNRUN\r\n");
@@ -689,13 +715,22 @@ static void command(char *s) {
         change(ZEROING);
         return;
     }
-    bool motor = !strcmp(s, "@AUTOCOARSE");
-    if ((motor || !strcmp(s, "APPRE00001")) && state == READY && bias > 0 && z == c[PARK]) {
+    bool fast = !strncmp(s, "@ZFAST ", 7);
+    if (fast && (!parse_values(s + 6, a, 3) || !between(a[0], 2, 100) ||
+                 a[1] < a[0] || a[1] >= abs(c[END] - c[PARK]) || !between(a[2], 0, 1))) {
+        stop("FAST_RANGE");
+        return;
+    }
+    bool motor = fast ? a[2] != 0 : !strcmp(s, "@AUTOCOARSE");
+    if ((fast || motor || !strcmp(s, "APPRE00001")) && state == READY && bias > 0 &&
+        z == c[PARK]) {
         if (!detect.valid || now - detect.calibrated > 60000 || (motor && !c[DRIVER])) {
             stop("ZERO_REQUIRED");
             return;
         }
         detect.allow_motor = motor;
+        detect.fast_step = fast ? a[0] : 1;
+        detect.fast_span = fast ? a[1] : 0;
         stationary(SETTLE);
         change(APPROACH);
         return;

@@ -345,3 +345,77 @@ def test_filtered_window_crossing_and_deadline():
     assert "STATE=HOLD" not in run(
         arm(), zero(), "APPRE00001", "!t49", "@STOP", "!t500"
     )
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_fast_boundary(direction):
+    lines = run(
+        arm(end=32768 + direction * 25),
+        "!r32768",
+        zero(),
+        "@ZFAST 10 23 0",
+        "!t49",
+        "!p",
+        "!t1",
+        "!p",
+        "!t50",
+        "!p",
+        "!t50",
+        "!p",
+        "!t50",
+        "!p",
+        "!t50",
+        "!p",
+        "!t50",
+    )
+    assert [int(s.split(",")[2]) for s in lines if s.startswith("OUTPUT=")] == [
+        32768 + direction * n for n in (0, 10, 20, 23, 24, 25)
+    ]
+    assert f"FINE=BOUNDARY,{32768 + direction * 23}" in lines
+    assert "FAULT=APPROACH_LIMIT" in lines
+
+
+def test_fast_latch():
+    lines = run(
+        arm(),
+        "!r32768",
+        zero(),
+        "@ZFAST 10 90 0",
+        "!t50",
+        "!r32720",
+        "!t50",
+        "!p",
+        "!r32768",
+        "!t50",
+        "!p",
+        "!r0",
+        "!t1",
+        "!p",
+    )
+    assert "FINE=CURRENT,32778,150" in lines
+    assert [int(s.split(",")[2]) for s in lines if s.startswith("OUTPUT=")] == [
+        32779,
+        32780,
+        32768,
+    ]
+    assert "FAULT=OVERCURRENT_OR_RAIL" in lines
+
+
+@pytest.mark.parametrize(
+    "arg", ["0 90 0", "101 50 0", "10 100 0", "10 9 0", "10 90 2", "10 90"]
+)
+def test_fast_reject(arg):
+    assert "FAULT=FAST_RANGE" in run(arm(), zero(), "@ZFAST " + arg)
+
+
+def test_fast_motor_no_repeat():
+    lines = run(
+        arm(end=32773, driver=1, budget=1),
+        "!r32768",
+        zero(),
+        "@ZFAST 4 4 1",
+        "!t445",
+        "!p",
+    )
+    assert lines.count("FINE=BOUNDARY,32772") == 1
+    assert "OUTPUT=32768,32768,32769,66,1" in lines

@@ -116,10 +116,29 @@ class Settings:
         self.z_direction.addItems(
             ["请选择实测 Z 方向", "增码后退（退针码较大）", "减码后退（退针码较小）"]
         )
-        self.auto_motor = W.QCheckBox("本次允许自动粗进（仅限已验证退针余量）")
+        self.auto_motor = W.QCheckBox("允许电机粗进（已验余量）")
         guard.addWidget(self.z_direction)
         guard.addWidget(self.auto_motor)
-        guard.addWidget(W.QLabel("自动精进固定 1 码，采零后再启动"))
+        self.fast_span = W.QSpinBox()
+        self.fast_span.setRange(0, 65533)
+        self.fast_span.setSpecialValueText("关闭")
+        self.fast_step = W.QSpinBox()
+        self.fast_step.setRange(2, 100)
+        self.fast_step.setValue(2)
+        self.fast_span.setToolTip(
+            "从退针码起算，仅填已验证无接触的初段长度，单位为 DAC 码。电机推进后不重复。"
+        )
+        self.fast_step.setToolTip(
+            "仅用于初段。达到目标电流的 25% 或走完初段后固定 1 码。"
+        )
+        guard.addWidget(W.QLabel("已验证快进段 / 码"))
+        guard.addWidget(self.fast_span)
+        guard.addWidget(W.QLabel("快步 / 码"))
+        guard.addWidget(self.fast_step)
+        for w in (self.widgets["park"], self.widgets["end"], self.z_direction):
+            (
+                w.valueChanged if isinstance(w, W.QSpinBox) else w.currentIndexChanged
+            ).connect(lambda: self.fast_span.setValue(0))
         grid.addLayout(guard, 3, 0, 1, 3)
         self.preset(50)
         self.apply(DEFAULTS)
