@@ -7,9 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum State { LOCKED, MONITOR, READY, APPROACH, COARSE, HOLD, SCAN, SWEEP, FAULT, ULNTEST, ULNRUN };
+enum State { LOCKED, MONITOR, READY, APPROACH, COARSE, HOLD, SCAN, SWEEP, FAULT, ULNTEST, ULNRUN, ZEROING };
 static const char *names[] = {"LOCKED", "MONITOR", "READY", "APPROACH", "COARSE",
-                              "HOLD",   "SCAN",    "SWEEP", "FAULT", "ULNTEST", "ULNRUN"};
+                              "HOLD",   "SCAN",    "SWEEP", "FAULT", "ULNTEST", "ULNRUN", "ZEROING"};
 static uint32_t last_hold;
 static bool fast_monitor;
 static unsigned block_count;
@@ -49,7 +49,30 @@ static uint32_t now, last_sample, heartbeat, report, entered, at_position, step_
 static int x, y, z, bias, raw, pa, smooth, total_steps, remaining, step_dir;
 static bool armed, configured, valid_filter, auto_step, write_failed;
 static float filtered, integral, origin;
-static int xb, xe, yb, ye, inc, dwell, cc, fields, ix, iy, nx, ny;
+static int cc;
+// One fresh window after settling, never a pipeline of outstanding moves.
+enum { WINDOW = 20, BASE_SAMPLES = 3000, SETTLE = 10, MOTOR_SETTLE = 100 };
+static struct {
+    int samples[WINDOW], index, count, first, windows, sign;
+    int64_t sum;
+    uint32_t since, delay, last, calibrated;
+    float offset;
+    double total, squares;
+    unsigned n;
+    bool valid, allow_motor, crossed;
+} detect;
+static void stationary(unsigned delay) {
+    detect.since = detect.last = now;
+    detect.delay = delay;
+    detect.index = detect.count = detect.windows = 0;
+    detect.sum = 0;
+    detect.crossed = false;
+}
+static bool controlled(void) {
+    return state == ZEROING || state == APPROACH || (state == COARSE && auto_step) ||
+           state == HOLD || (state == SCAN && cc);
+}
+static int xb, xe, yb, ye, inc, dwell, fields, ix, iy, nx, ny;
 static int curve_ch, curve_stop, curve_step, curve_delay;
 static char input[320];
 static unsigned used;
@@ -82,6 +105,7 @@ static void change(enum State s) {
     emit("STATE=%s\r\n", names[s]);
 }
 static void stop(const char *reason) {
+    detect.valid = false;
     motor_off();
     if (armed) {
         // Try every independent output even on failure. No physical position sensor.
@@ -130,10 +154,12 @@ static bool measure(void) {
     }
     pa = to_pa(raw);
     if (armed && (raw <= 1 || raw >= 65534 || abs(pa) >= c[TRIP])) {
-        emit("TRIP=%d,%d\r\n", raw, pa);
         stop("OVERCURRENT_OR_RAIL");
+        emit("TRIP=%d,%d\r\n", raw, pa);
         return false;
     }
+    if (controlled() || (state == READY && detect.valid))
+        return true;
     if (!valid_filter)
         filtered = pa;
     else
@@ -187,6 +213,7 @@ static void configure(const char *s, bool monitor) {
         emit("ERR=LOCK_FIRST\r\n");
         return;
     }
+    detect.valid = false;
     fast_monitor = false;
     configured = valid_filter = false;
     state = LOCKED;
@@ -248,13 +275,20 @@ static void coarse(int steps, bool automated) {
     step_dir = (steps > 0 ? 1 : -1) * c[DIR];
     step_at = now;
     change(COARSE);
+    if (automated)
+        stationary(MOTOR_SETTLE);
 }
 static void hold(void) {
+    detect.sign = smooth > 0 ? 1 : -1;
     origin = z;
     integral = 0;
     change(HOLD);
 }
 static void feedback(void) {
+    if (smooth * detect.sign < c[TARGET] / 2) {
+        stop("FEEDBACK_LOST");
+        return;
+    }
     // Scale log1p(code) like the Red Panda table, with local ADC zero and gain.
     float unit = 65536.f * abs(c[RK]) / (span[c[RANGE]] * 1000000.f);
     float e =
@@ -263,23 +297,25 @@ static void feedback(void) {
     int dir = mode_sign();
     float desired = origin + dir * (integral + di + p);
     int next = (int)lroundf(desired);
+    // Integral history must not drive further in at or above setpoint.
+    if (abs(smooth) >= c[TARGET] && (next - z) * dir > 0)
+        next = z;
     int delta = next - z;
-    if (abs(delta) > c[ZSTEP])
-        next = z + (delta > 0 ? 1 : -1) * c[ZSTEP];
+    if (abs(delta) > 1)
+        next = z + (delta > 0 ? 1 : -1);
     if (!between(next, c[PARK], c[END])) {
         stop("Z_LIMIT");
         return;
     }
-    if (abs(delta) <= c[ZSTEP] || delta * dir * di < 0)
-        integral += di;
+    integral += copysignf(fminf(fabsf(di), 1.0f), di);
     if (abs(abs(smooth) - c[TARGET]) <= c[TARGET] / 5)
         unstable = now;
     if (now - unstable > 500) {
         stop("FEEDBACK_LOST");
         return;
     }
-    if (next != z)
-        move(3, next);
+    if (next != z && move(3, next))
+        stationary(SETTLE);
 }
 static bool xy_ok(int value) { return abs(value - 32768) <= c[XYLIMIT]; }
 static void point(void) {
@@ -288,6 +324,8 @@ static void point(void) {
     if (!move(1, tx) || !move(2, ty))
         return;
     at_position = now;
+    if (cc)
+        stationary(SETTLE);
 }
 static void start_scan(void) {
     int mask = fields;
@@ -311,12 +349,13 @@ static void start_scan(void) {
 static void sample_pixel(void) {
     if (now - at_position < (unsigned)dwell)
         return;
-    if (cc && (abs(abs(smooth) - c[TARGET]) > c[TARGET] / 5 ||
-               abs(abs(pa) - c[TARGET]) > c[TARGET] / 3)) {
+    if (cc && abs(smooth * detect.sign - c[TARGET]) > c[TARGET] / 5) {
         if (now - at_position > (unsigned)dwell + 500)
             stop("PIXEL_TIMEOUT");
         return;
     }
+    if (cc)
+        unstable = now;
     // Record actual DAC command at time of conversion, before the next PI update.
     emit("SCPOX=%05d\r\nSCPOY=%05d\r\nSCCUR=%05d\r\n", x, y, cc ? z : raw);
     if (state != SCAN)
@@ -351,14 +390,123 @@ static void stream_adc(void) {
     }
 }
 
+// Raw trip/rail checks in measure() run first, even while settling or zeroing.
+// Returns true only on a complete non-overlapping decision window.
+static bool current_window(void) {
+    if (now - detect.last != 1) {
+        stop("SAMPLE_GAP");
+        return false;
+    }
+    detect.last = now;
+    if (now - detect.since <= detect.delay)
+        return false;
+    if (detect.count == WINDOW)
+        detect.sum -= detect.samples[detect.index];
+    else
+        detect.count++;
+    detect.sum += pa;
+    detect.samples[detect.index] = pa;
+    detect.index = (detect.index + 1) % WINDOW;
+    if (detect.count != WINDOW)
+        return false;
+    float mean = (float)detect.sum / WINDOW;
+    filtered = mean - detect.offset;
+    smooth = (int)lroundf(filtered);
+    if (state == ZEROING) {
+        // Never learn a contact as zero. Keep the accepted offset fixed.
+        if (fabsf(mean) >= c[TARGET] * 0.5f) {
+            stop("ZERO_LEVEL");
+            return false;
+        }
+        detect.total += mean;
+        detect.squares += mean * mean;
+        if (++detect.n == BASE_SAMPLES) {
+            float base = detect.total / BASE_SAMPLES;
+            float variance = detect.squares / BASE_SAMPLES - base * base;
+            if (variance > 0.01f * c[TARGET] * c[TARGET] || fabsf(base) > c[TARGET] * 0.2f) {
+                stop("ZERO_NOISE");
+                return false;
+            }
+            detect.offset = base;
+            detect.valid = true;
+            detect.calibrated = now;
+            emit("ZERO=%d,%d\r\n", (int)lroundf(base * 1000),
+                 (int)lroundf(sqrtf(fmaxf(0, variance)) * 1000));
+            if (state == ZEROING)
+                change(READY);
+        }
+        return false;
+    }
+    if (abs(smooth) >= 2 * c[TARGET]) {
+        stop("FILTER_HIGH");
+        return false;
+    }
+    if (state == APPROACH || state == COARSE) {
+        if (abs(smooth) >= c[TARGET])
+            detect.crossed = true;
+        if (z == c[PARK] && abs(smooth) >= c[TARGET] / 2) {
+            stop("CONTACT_AT_PARK");
+            return false;
+        }
+    }
+    return detect.index == 0;
+}
+
+// Inconsistent readings never authorize another forward step.
+static void approach_decision(void) {
+    if (++detect.windows == 1) {
+        detect.first = smooth;
+        return;
+    }
+    bool above = abs(smooth) >= c[TARGET];
+    if ((!above && detect.crossed) || above != (abs(detect.first) >= c[TARGET]) ||
+        abs(smooth - detect.first) > c[TARGET] / 3) {
+        stop("UNSTABLE_CURRENT");
+        return;
+    }
+    if (above) {
+        hold();
+        return;
+    }
+    if (state == COARSE) {
+        motor_step(step_dir);
+        total_steps++;
+        remaining = 0;
+        step_at = now;
+        stationary(0);
+        return;
+    }
+    if (z == c[END]) {
+        if (detect.allow_motor && abs(smooth) < c[TARGET] / 2 &&
+            abs(detect.first) < c[TARGET] / 2)
+            coarse(1, true);
+        else
+            stop("APPROACH_LIMIT");
+        return;
+    }
+    if (move(3, z + mode_sign()))
+        stationary(c[INTERVAL] > SETTLE ? (unsigned)c[INTERVAL] : SETTLE);
+}
+
 static void run_control(void) {
     if (!measure())
         return;
     if (state == MONITOR && fast_monitor)
         stream_adc();
+    bool decision = false;
+    if (controlled() || (state == READY && detect.valid)) {
+        decision = current_window();
+        if (!armed)
+            return;
+    }
     switch (state) {
     case COARSE:
-        if (step_dir * c[DIR] > 0 && abs(pa) >= c[TARGET]) {
+        if (auto_step && remaining) {
+            if (decision)
+                approach_decision();
+            break;
+        }
+        if (!auto_step && step_dir * c[DIR] > 0 && abs(pa) >= c[TARGET]) {
             stop("CONTACT_DURING_STEP");
             return;
         }
@@ -372,43 +520,34 @@ static void run_control(void) {
         } else {
             motor_off();
             emit("STEPS=%d\r\n", total_steps);
+            if (state != COARSE)
+                return;
             if (auto_step) {
-                valid_filter = false;
                 change(APPROACH);
+                stationary(MOTOR_SETTLE);
             } else
                 change(READY);
         }
         break;
     case APPROACH:
-        if (abs(pa) >= c[TARGET]) {
-            if (z == c[PARK]) {
-                stop("CONTACT_AT_PARK");
-                return;
-            }
-            filtered = smooth = pa;
-            hold();
-            break;
-        }
-        if (now - entered < (unsigned)c[INTERVAL])
-            break;
-        entered = now;
-        if (z == c[END]) {
-            if (c[DRIVER])
-                coarse(1, true);
-            else
-                stop("APPROACH_LIMIT");
-        } else {
-            int step = abs(c[END] - z) < c[ZSTEP] ? abs(c[END] - z) : c[ZSTEP];
-            move(3, z + mode_sign() * step);
-        }
+        if (decision)
+            approach_decision();
         break;
     case HOLD:
-        feedback();
+        if (decision)
+            feedback();
         break;
     case SCAN:
-        sample_pixel();
-        if (state == SCAN && cc)
-            feedback();
+        if (!cc || decision) {
+            if (cc && smooth * detect.sign < c[TARGET] / 2) {
+                stop("FEEDBACK_LOST");
+                return;
+            }
+            int old_ix = ix, old_iy = iy;
+            sample_pixel();
+            if (state == SCAN && cc && old_ix == ix && old_iy == iy)
+                feedback();
+        }
         break;
     case SWEEP:
         if (now - at_position >= (unsigned)curve_delay) {
@@ -488,6 +627,7 @@ static void command(char *s) {
     if (!strcmp(s, "VERSI00000")) {
         emit("VERSI=H723-STM-1\r\n");
         emit("CAP=ULNTEST\r\n");
+        emit("CAP=SAFEZ1\r\n");
         emit("CAP=RAW1K\r\n");
         emit("CAP=ULNRUN\r\n");
         return;
@@ -543,14 +683,25 @@ static void command(char *s) {
         emit("ERR=LOCKED\r\n");
         return;
     }
-    if (!strcmp(s, "APPRE00001") && state == READY && bias > 0 && z == c[PARK]) {
-        if (abs(pa) >= c[TARGET]) {
-            stop("CONTACT_AT_PARK");
+    if (!strcmp(s, "@ZERO") && state == READY && bias > 0 && z == c[PARK]) {
+        memset(&detect, 0, sizeof(detect));
+        stationary(MOTOR_SETTLE);
+        change(ZEROING);
+        return;
+    }
+    bool motor = !strcmp(s, "@AUTOCOARSE");
+    if ((motor || !strcmp(s, "APPRE00001")) && state == READY && bias > 0 && z == c[PARK]) {
+        if (!detect.valid || now - detect.calibrated > 60000 || (motor && !c[DRIVER])) {
+            stop("ZERO_REQUIRED");
             return;
         }
+        detect.allow_motor = motor;
+        stationary(SETTLE);
         change(APPROACH);
         return;
     }
+    if (state == READY)
+        detect.valid = false;
     if (!strncmp(s, "@JOG ", 5) && state == READY && parse_values(s + 4, a, 1)) {
         coarse(a[0], false);
         return;

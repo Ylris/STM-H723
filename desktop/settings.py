@@ -32,7 +32,7 @@ GROUPS = [
             ("adc", "ADS8685 量程"),
             ("zero", "零输入码", 28672, 36864),
             ("r_kohm", "跨阻 kΩ（含符号）", -1000000, 1000000),
-            ("alpha", "滤波系数 ×1000", 1, 1000),
+            ("alpha", "常规显示滤波 ×1000", 1, 1000),
             ("kp", "Kp ×10⁶", 0, 1000000),
             ("ki", "Ki ×10⁶ / 次", 1, 1000000),
             ("bias_max_mV", "偏置上限 mV", 1, 4999),
@@ -43,8 +43,8 @@ GROUPS = [
         [
             ("park", "Z 退针位置", 1, 65535),
             ("end", "Z 靠近端点", 1, 65535),
-            ("z_step", "Z 每次最大步长", 1, 100),
-            ("z_ms", "精进针间隔 ms", 1, 1000),
+            ("z_step", "曲线步长上限", 1, 100),
+            ("z_ms", "Z 静置 ms（至少10）", 10, 1000),
             ("xy_limit", "XY 最大偏移", 0, 32767),
             ("electrode", "电极最大偏移", 1, 32767),
         ],
@@ -107,8 +107,20 @@ class Settings:
             button.clicked.connect(fn)
             bar.addWidget(button)
         self.motor_test = W.QPushButton("ULN2003 空载试转…")
-        self.motor_test.setToolTip("需支持试转的新固件和 LOCKED 状态。固定使用 PD8～PD11。")
+        self.motor_test.setToolTip(
+            "需支持试转的新固件和 LOCKED 状态。固定使用 PD8～PD11。"
+        )
         bar.addWidget(self.motor_test)
+        guard = W.QHBoxLayout()
+        self.z_direction = W.QComboBox()
+        self.z_direction.addItems(
+            ["请选择实测 Z 方向", "增码后退（退针码较大）", "减码后退（退针码较小）"]
+        )
+        self.auto_motor = W.QCheckBox("本次允许自动粗进（仅限已验证退针余量）")
+        guard.addWidget(self.z_direction)
+        guard.addWidget(self.auto_motor)
+        guard.addWidget(W.QLabel("自动精进固定 1 码，采零后再启动"))
+        grid.addLayout(guard, 3, 0, 1, 3)
         self.preset(50)
         self.apply(DEFAULTS)
         if PREFS.exists():
@@ -121,10 +133,15 @@ class Settings:
             except (OSError, ValueError, TypeError):
                 pass
         self.widgets["driver"].currentIndexChanged.connect(self.sync_motor)
+        self.z_direction.currentIndexChanged.connect(
+            lambda: self.auto_motor.setChecked(False)
+        )
         self.sync_motor()
 
     def sync_motor(self):
         mode = self.widgets["driver"].currentData()
+        self.auto_motor.setChecked(False)
+        self.auto_motor.setEnabled(bool(mode))
         for key in ("pin1", "pin2", "pin3", "pin4", "direction", "budget", "period"):
             self.widgets[key].setEnabled(mode != 0 and (key != "pin4" or mode == 1))
 

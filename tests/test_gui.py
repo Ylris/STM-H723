@@ -53,11 +53,12 @@ def test_gui(monkeypatch, tmp_path):
     monkeypatch.setattr(W.QMessageBox, "question", lambda *args: W.QMessageBox.Yes)
     app = W.QApplication.instance() or W.QApplication([])
     w = gui.MainWindowController()
+    w.settings.z_direction.setCurrentIndex(2)
     w.show()
     u = w.ui
 
     def wait(state):
-        for _ in range(170):
+        for _ in range(350):
             QtTest.QTest.qWait(15)
             if w.state == state:
                 return
@@ -69,8 +70,16 @@ def test_gui(monkeypatch, tmp_path):
         assert not u.pushButton_approach.isEnabled()
         w.monitor.click()
         wait("MONITOR")
+        w.settings.z_direction.setCurrentIndex(1)
+        w.arm.click()
+        assert w.state == "MONITOR"
+        w.settings.z_direction.setCurrentIndex(2)
         w.arm.click()
         wait("READY")
+        u.pushButton_approach.click()
+        wait("ZEROING")
+        wait("READY")
+        assert w.zeroed and (w.folder / "zero.json").exists()
         u.pushButton_approach.click()
         wait("HOLD")
         assert u.radioButton_scan_cc.isChecked()
@@ -173,6 +182,7 @@ def test_late_locked_before_config(monkeypatch, tmp_path):
     monkeypatch.setattr(W.QMessageBox, "question", lambda *args: W.QMessageBox.Yes)
     app = W.QApplication.instance() or W.QApplication([])
     w = gui.MainWindowController()
+    w.settings.z_direction.setCurrentIndex(2)
     w.timer.stop()
     w.port = Sim()
     w.valid = True
@@ -197,6 +207,7 @@ def test_config_cancellation(monkeypatch, tmp_path):
     monkeypatch.setattr(W.QMessageBox, "question", lambda *args: W.QMessageBox.Yes)
     app = W.QApplication.instance() or W.QApplication([])
     w = gui.MainWindowController()
+    w.settings.z_direction.setCurrentIndex(2)
     w.timer.stop()
     w.port = SimpleNamespace(close=lambda: None)
     w.valid = True
@@ -245,6 +256,7 @@ def test_unsafe_input_keeps_approach_disabled(monkeypatch, tmp_path):
     monkeypatch.setattr(W.QMessageBox, "question", lambda *args: W.QMessageBox.Yes)
     app = W.QApplication.instance() or W.QApplication([])
     w = gui.MainWindowController()
+    w.settings.z_direction.setCurrentIndex(2)
     w.timer.stop()
     w.port = Sim()
     w.valid = True

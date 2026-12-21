@@ -35,7 +35,7 @@ class MainWindowController(W.QMainWindow):
         super().__init__()
         self.ui = u = Ui_MainWindow()
         u.setupUi(self)
-        self.setWindowTitle("OpenSTM   /   STM32H723   ·   整机联调 (滤波版)")
+        self.setWindowTitle("OpenSTM   /   STM32H723   ·   整机联调 (主控采零版)")
         self.port = None
         self.state = "OFFLINE"
         self.rx = bytearray()
@@ -56,6 +56,7 @@ class MainWindowController(W.QMainWindow):
         self.codes = deque(maxlen=40)
         self.last_plot = self.last_ping = self.last_rx = 0
         self.commands = CommandSendHandle(self)
+        self.can_zero = self.zeroed = False
         self.can_raw = False
         self.fast_file = None
         self.filter_view = FilterView(self)
@@ -162,7 +163,7 @@ class MainWindowController(W.QMainWindow):
         u.pushButton_retract.setText("退针")
         u.pushButton_approach.setText("自动进针")
         u.pushButton_retract.clicked.connect(self.stop)
-        u.pushButton_approach.clicked.connect(lambda: self.send("APPRE00001"))
+        u.pushButton_approach.clicked.connect(self.auto_approach)
         u.pushButton_approach_fw.clicked.connect(
             lambda: self.send(f"@JOG {u.spinBox_approach_fw.value()}")
         )
@@ -332,6 +333,44 @@ class MainWindowController(W.QMainWindow):
             u.spinBox_settings_biasVoltage,
         ]
 
+    def auto_approach(self):
+        if not self.can_zero or self.state != "READY" or self.bench:
+            return
+        port = self.port
+        if not self.zeroed:
+            text = "确认针尖在已验证的退针位置、远离样品，TIA 已正确接入且无隧穿电流？\n主控保持当前偏置并采零约 3.12 秒。采完不会自动进针。"
+            cmd = "@ZERO"
+        else:
+            motor = self.settings.auto_motor.isChecked() and self.cfg["driver"]
+            text = "Z 每次仅走 1 码，停稳后用两个 20 ms 窗口判断。\n"
+            if motor:
+                text += f"允许到端点后退针并粗进，预算 {self.cfg['budget']} 步。已实测有效退针量覆盖电机最坏单步位移和余量？"
+                cmd = "@AUTOCOARSE"
+            else:
+                text += (
+                    "仅使用 Z，电机不会自动推进。确认端点、方向和机械余量，开始进针？"
+                )
+                cmd = "APPRE00001"
+        if (
+            W.QMessageBox.question(
+                self,
+                "主控采零与进针",
+                text,
+                W.QMessageBox.Yes | W.QMessageBox.No,
+                W.QMessageBox.No,
+            )
+            != W.QMessageBox.Yes
+        ):
+            return
+        if (
+            self.port is port
+            and self.state == "READY"
+            and self.zeroed == (cmd != "@ZERO")
+        ):
+            self.zeroed = False
+            self.ui.pushButton_approach.setEnabled(False)
+            self.send(cmd)
+
     def estimate(self):
         u = self.ui
         for size, step, label, is_line in [
@@ -369,6 +408,7 @@ class MainWindowController(W.QMainWindow):
     def sync(self, state):
         self.state = state
         if state in ("LOCKED", "OFFLINE", "FAULT"):
+            self.settings.auto_motor.setChecked(False)
             self.reading.setText("  未采集")
         self.status.setText("   H723   /   " + state)
         u = self.ui
@@ -394,7 +434,21 @@ class MainWindowController(W.QMainWindow):
             w.setEnabled(locked or not self.port)
         u.label_approach_status.setText(state)
         u.tab_3.setEnabled(ready)
-        u.pushButton_approach.setEnabled(ready)
+        if state in ("LOCKED", "FAULT", "OFFLINE", "SYNCING", "ZEROING", "STOPPING"):
+            self.zeroed = False
+        u.pushButton_approach.setText(
+            {
+                "ZEROING": "采零中…",
+                "APPROACH": "进针中",
+                "COARSE": "粗进中",
+                "HOLD": "已闭环",
+            }.get(state, "自动进针" if self.zeroed else "主控采零")
+        )
+        u.pushButton_approach.setEnabled(
+            ready and self.can_zero and self.cfg.get("bias_mV", 0) > 0
+        )
+        if ready and not self.can_zero:
+            self.log("主控未支持进针采零，已禁用自动进针。")
         u.pushButton_approach_fw.setEnabled(ready and bool(self.cfg.get("driver")))
         for w in (u.pushButton_curve_dibegin, u.pushButton_curve_bbegin):
             w.setEnabled(ready)
@@ -474,6 +528,9 @@ class MainWindowController(W.QMainWindow):
             raise OSError("USB 写入不完整")
 
     def send(self, s):
+        if self.zeroed and s.startswith(("@SET ", "@JOG ", "@SWEEP ", "SC")):
+            self.zeroed = False
+            self.ui.pushButton_approach.setText("主控采零")
         if not self.valid:
             return
         try:
@@ -507,6 +564,7 @@ class MainWindowController(W.QMainWindow):
             f.close()
 
     def disconnect(self, reason=""):
+        self.can_zero = self.zeroed = False
         self.can_raw = False
         self.valid = False
         self.can_test_motor = self.can_run_motor = False
@@ -536,6 +594,14 @@ class MainWindowController(W.QMainWindow):
             self.log(str(e))
             return
         if not monitor:
+            direction = self.settings.z_direction.currentIndex()
+            if not direction or (direction == 1) != (cfg["park"] > cfg["end"]):
+                self.log(
+                    "未启用。请在联调参数核实实测方向。增码后退要求退针码大于靠近码，减码后退则相反。"
+                )
+                self.ui.tabWidget.setCurrentIndex(4)
+                self.settings.z_direction.setFocus()
+                return
             summary = f"Z 退针 {cfg['park']} → 靠近 {cfg['end']} 码，偏置 {cfg['bias_mV']} mV\n目标 {cfg['target_pA']} pA，过流 {cfg['trip_pA']} pA\n"
             summary += (
                 "外接驱动已选，核对引脚、使能极性和方向。"
@@ -571,7 +637,16 @@ class MainWindowController(W.QMainWindow):
                 self.fast_file = (self.folder / "current_1k.csv").open("w", newline="")
                 self.writer = csv.writer(self.fast_file)
                 self.writer.writerow(
-                    ["ms", "adc", "raw_pA", "window_ms", "mean_pA", "offset_pA", "corrected_pA", "rail"]
+                    [
+                        "ms",
+                        "adc",
+                        "raw_pA",
+                        "window_ms",
+                        "mean_pA",
+                        "offset_pA",
+                        "corrected_pA",
+                        "rail",
+                    ]
                 )
                 self.filter_view.start(cfg)
         except OSError as e:
@@ -601,6 +676,10 @@ class MainWindowController(W.QMainWindow):
             return
         try:
             t = time.monotonic()
+            if self.zeroed and t >= self.zero_until:
+                self.zeroed = False
+                self.ui.pushButton_approach.setText("主控采零")
+                self.log("进针零点已到期，请重新确认间隙并采零。")
             self.check_config_timeout()
             if (
                 self.bench
@@ -656,6 +735,29 @@ class MainWindowController(W.QMainWindow):
             self.stop()
             return
         if not self.valid:
+            return
+        if key == "CAP" and data == "SAFEZ1":
+            self.can_zero = True
+            return
+        if key == "ZERO" and self.state == "ZEROING":
+            offset, noise = map(int, data.split(","))
+            self.zeroed = True
+            self.zero_until = time.monotonic() + 59
+            self.log(
+                f"主控采零完成，偏移 {offset / 1000:+.2f} pA，标准差 {noise / 1000:.2f} pA。60 秒内可启动进针。"
+            )
+            if self.telemetry:
+                self.telemetry.flush()
+                Path(self.telemetry.name).with_name("zero.json").write_text(
+                    json.dumps(
+                        {
+                            "offset_pA": offset / 1000,
+                            "noise_pA": noise / 1000,
+                            "window_ms": 20,
+                            "samples": 3000,
+                        }
+                    )
+                )
             return
         if key == "CAP" and data == "RAW1K":
             self.can_raw = True
@@ -737,7 +839,13 @@ class MainWindowController(W.QMainWindow):
             self.log(line)
             self.log(
                 {
-                    "CONTACT_AT_PARK": "退针位置电流已达目标，先核对间隙及电流基线。",
+                    "ZERO_LEVEL": "采零期间电流过大，检查间隙、TIA 和偏置。",
+                    "ZERO_NOISE": "零点偏移或波动过大，不能用于进针。",
+                    "ZERO_REQUIRED": "请在已确认的退针位置重新执行主控采零。",
+                    "SAMPLE_GAP": "采样间隔异常，已中止运动。请核实 USB 和主控负载。",
+                    "FILTER_HIGH": "扣零后电流已达两倍目标，已停止。",
+                    "UNSTABLE_CURRENT": "两个窗口读数不一致，已停止，检查干扰和机械稳定性。",
+                    "CONTACT_AT_PARK": "退针位置电流已达目标的一半，先核对间隙及电流基线。",
                     "UNSAFE_INPUT": "启用前电流越限或 ADC 饱和，未启用输出。",
                     "ADC_REGISTER": "检查模拟电源、隔离侧 3.3 V 和 ADC 片选、回读引脚。",
                     "ADC_FRAME": "检查 ADC 配置、供电和 SPI 返回帧。",
@@ -774,7 +882,7 @@ class MainWindowController(W.QMainWindow):
                     f"  ADC {raw}   ·   均值 {avg:.1f}  /  {mv:+.2f} mV"
                 )
             else:
-                self.reading.setText(f"  {smooth} pA   ·   Z {z}   ·   Δ {err} pA")
+                self.reading.setText(f"  原始 {pa}  /  滤波 {smooth} pA   ·   Z {z}")
             u.lcdNumber_curve_resister.display(raw)
             u.lcdNumber_curve_voltage.display(
                 round((raw - 32768) * SPANS[self.cfg["adc"]] / 65536, 2)

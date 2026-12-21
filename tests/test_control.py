@@ -25,12 +25,22 @@ def arm(**updates):
     return frame(DEFAULTS | updates) + "\n@ARM"
 
 
+def advance(ms):
+    return "@PING\n!t400\n" * (ms // 400) + f"@PING\n!t{ms % 400}"
+
+
+def zero():
+    return "@ZERO\n" + advance(3200)
+
+
 def scan(cc=1, n=60):
     return f"SCXBE32768\nSCXEN{32768 + 10 * (n - 1)}\nSCYBE32768\nSCYEN{32768 + 10 * (n - 1)}\nSCINC00010\nSCDLY00004\nSCCMO{cc:05d}\nSCREG00002"
 
 
 def test_full_scan(tmp_path):
-    frames = run(arm(), "APPRE00001", "!t200", scan(), *["@PING\n!t300"] * 60, "!p")
+    frames = run(
+        arm(), zero(), "APPRE00001", advance(2200), scan(), advance(160000), "!p"
+    )
     assert "STATE=HOLD" in frames
     assert "SCOKO=00000" in frames
     assert frames[-1] == "OUTPUT=32768,32768,32768,0,0"
@@ -52,7 +62,7 @@ def test_full_scan(tmp_path):
         ("!r0\n!t1", "OVERCURRENT_OR_RAIL"),
         ("!e1\n!t1", "ADC_FRAME"),
         ("!e2\n!t1\n@STOP", "PARK_UNCONFIRMED_RESET"),
-        ("!r32768\nAPPRE00001\n!t300", "APPROACH_LIMIT"),
+        ("!r32768\n" + zero() + "\nAPPRE00001\n" + advance(5100), "APPROACH_LIMIT"),
         ("@SET 3 40000", "COMMAND_OR_RANGE"),
         ("@JOG 1", "STEP_BUDGET"),
         ("x" * 325, "BAD_FRAME"),
@@ -102,7 +112,15 @@ def test_ch():
 
 
 def test_auto_step():
-    lines = run(arm(driver=1, budget=5, end=32795), "APPRE00001", "!t500", "!p")
+    lines = run(
+        arm(driver=1, budget=5, end=32793),
+        zero(),
+        "@AUTOCOARSE",
+        advance(1595),
+        "!r32598",
+        "!t60",
+        "!p",
+    )
     assert "STATE=COARSE" in lines and "STATE=HOLD" in lines
 
 
@@ -249,3 +267,81 @@ def test_raw_monitor_only():
     assert lines[-1] == "OUTPUT=32768,32768,32768,0,0"
     assert "ERR=CONFIG_FIRST" in run(fast, "@ARM")
     assert not any(v.startswith("RAW=") for v in run(fast, "!t9", arm(), "!t100"))
+
+
+def test_zero_and_waits():
+    lines = run(
+        arm(park=32768, end=32760, z_step=50, z_ms=1),
+        "!r32736",
+        zero(),
+        "APPRE00001",
+        "!t49",
+        "!p",
+        "!t1",
+        "!p",
+        "!r32576",
+        "!t49",
+        "!p",
+        "!t1",
+        "!p",
+    )
+    assert "ZERO=100000,0" in lines
+    assert [v for v in lines if v.startswith("OUTPUT=")] == [
+        "OUTPUT=32768,32768,32768,66,0"
+    ] + ["OUTPUT=32768,32768,32767,66,0"] * 3
+    assert "STATE=HOLD" in lines
+    assert sum(s.startswith("OUTPUT=") for s in lines[: lines.index("STATE=HOLD")]) == 3
+
+
+@pytest.mark.parametrize(
+    "cmd,reason",
+    [
+        ("APPRE00001", "ZERO_REQUIRED"),
+        ("!r32608\n@ZERO\n!t120", "ZERO_LEVEL"),
+        ("!r32720\n" + zero(), "ZERO_NOISE"),
+        (zero() + "\n@SET 5 60\nAPPRE00001", "ZERO_REQUIRED"),
+        (zero() + "\nAPPRE00001\n!g2", "SAMPLE_GAP"),
+        (zero() + "\nAPPRE00001\n!t51\n!r24000\n!t1", "OVERCURRENT_OR_RAIL"),
+        (zero() + "\nAPPRE00001\n!t51\n!r65535\n!t1", "OVERCURRENT_OR_RAIL"),
+        ("@ZERO\n!r0\n!t1", "OVERCURRENT_OR_RAIL"),
+        (zero() + "\n!r32608\nAPPRE00001\n!t30", "CONTACT_AT_PARK"),
+        (zero() + "\nAPPRE00001\n!t80\n!r32600\n!t20", "UNSTABLE_CURRENT"),
+    ],
+)
+def test_filtered_protection(cmd, reason):
+    lines = run(arm(), cmd, "!p")
+    assert "FAULT=" + reason in lines
+    assert lines[-1] == "OUTPUT=32768,32768,32768,0,0"
+
+
+def test_no_implicit_motor_and_raw_trip_during_step():
+    base = [arm(end=32769, driver=1, budget=50), "!r32768", zero()]
+    assert "FAULT=APPROACH_LIMIT" in run(*base, "APPRE00001", "!t200")
+    lines = run(*base, "@AUTOCOARSE", "!t239", "!p", "!t1", "!p", "!r0", "!t1", "!m")
+    assert "OUTPUT=32768,32768,32768,66,0" in lines
+    assert "OUTPUT=32768,32768,32768,66,1" in lines
+    assert "FAULT=OVERCURRENT_OR_RAIL" in lines and lines[-1].startswith("MOTOR=0,")
+
+
+def test_filtered_window_crossing_and_deadline():
+    lines = run(
+        arm(),
+        "!r32768",
+        zero(),
+        "APPRE00001",
+        "!t70",
+        "!r32576",
+        "!t20",
+        "!r32768",
+        "!t10",
+        "!p",
+    )
+    assert "FAULT=UNSTABLE_CURRENT" in lines
+    assert "FAULT=ZERO_REQUIRED" in run(arm(), zero(), advance(60001), "APPRE00001")
+    assert "FAULT=FILTER_HIGH" in run(
+        arm(), zero(), "APPRE00001", "!t51", "!r32128", "!t30"
+    )
+    assert "FAULT=HEARTBEAT" in run(arm(), "@ZERO", "!t751")
+    assert "STATE=HOLD" not in run(
+        arm(), zero(), "APPRE00001", "!t49", "@STOP", "!t500"
+    )

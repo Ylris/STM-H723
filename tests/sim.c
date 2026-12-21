@@ -54,6 +54,9 @@ int main(void) {
             case 'm':
                 printf("MOTOR=%d,%d\n", energized, analog_calls);
                 break;
+            case 'g':
+                ms += arg;
+                break;
             case 't':
                 for (int i = 0; i < arg; i++)
                     control_tick(++ms);
