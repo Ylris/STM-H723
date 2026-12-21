@@ -2,6 +2,7 @@
 Modified for H723. See COPYING (GPLv3) and ../NOTICE.md.
 """
 
+import csv
 import json
 import time
 from collections import deque
@@ -13,6 +14,7 @@ import numpy as np
 import PyQt5
 from calibration import Calibration
 from CommandSend import CommandSendHandle
+from current_filter import FilterView
 from motor_test import MotorTest
 from protocol import SPANS, VERSION, Scan, directory, frame
 from PyQt5 import QtCore as C
@@ -33,7 +35,7 @@ class MainWindowController(W.QMainWindow):
         super().__init__()
         self.ui = u = Ui_MainWindow()
         u.setupUi(self)
-        self.setWindowTitle("OpenSTM   /   STM32H723   ·   整机联调 (标定版)")
+        self.setWindowTitle("OpenSTM   /   STM32H723   ·   整机联调 (滤波版)")
         self.port = None
         self.state = "OFFLINE"
         self.rx = bytearray()
@@ -54,6 +56,9 @@ class MainWindowController(W.QMainWindow):
         self.codes = deque(maxlen=40)
         self.last_plot = self.last_ping = self.last_rx = 0
         self.commands = CommandSendHandle(self)
+        self.can_raw = False
+        self.fast_file = None
+        self.filter_view = FilterView(self)
         self.layout_form()
         self.settings = Settings(u)
         self.settings.motor_test.clicked.connect(self.test_motor)
@@ -96,6 +101,7 @@ class MainWindowController(W.QMainWindow):
 
         self.connect_action = action("连接", self.quick_connect)
         self.monitor = action("采集监视", lambda: self.configure(True))
+        self.filter_button = action("电流滤波", self.open_filter)
         self.arm = action("启用输出…", lambda: self.configure(False))
         self.stop_button = action("停止并退针  Esc", self.stop)
         self.stop_button.setStyleSheet(
@@ -343,6 +349,11 @@ class MainWindowController(W.QMainWindow):
     def log(self, text):
         self.ui.textBrowser.append(str(text))
 
+    def open_filter(self):
+        self.filter_view.show()
+        self.filter_view.raise_()
+        self.filter_view.draw()
+
     def open_folder(self):
         path = getattr(self, "folder", BASE)
         path.mkdir(parents=True, exist_ok=True)
@@ -371,6 +382,9 @@ class MainWindowController(W.QMainWindow):
         self.connect_action.setText("断开" if self.port else "连接")
         u.pushButton_UART_Refresh.setEnabled(not self.port)
         u.comboBox_UART_Port.setEnabled(not self.port)
+        self.filter_button.setEnabled(
+            state == "MONITOR" and self.filter_view.stream is not None
+        )
         self.monitor.setEnabled(locked)
         self.arm.setEnabled(locked)
         self.settings.motor_test.setEnabled(
@@ -479,6 +493,10 @@ class MainWindowController(W.QMainWindow):
             s = self.active
             self.active = None
             s.finish(False)
+        self.filter_view.finish()
+        if self.fast_file:
+            f, self.fast_file = self.fast_file, None
+            f.close()
         if self.telemetry:
             f = self.telemetry
             self.telemetry = None
@@ -489,6 +507,7 @@ class MainWindowController(W.QMainWindow):
             f.close()
 
     def disconnect(self, reason=""):
+        self.can_raw = False
         self.valid = False
         self.can_test_motor = self.can_run_motor = False
         if self.port:
@@ -548,6 +567,13 @@ class MainWindowController(W.QMainWindow):
             (self.folder / "settings.json").write_text(json.dumps(cfg, indent=2))
             self.telemetry = (self.folder / "live.csv").open("w", buffering=1)
             self.telemetry.write("state,ms,adc,current_pA,filtered_pA,z,error_pA\n")
+            if monitor and self.can_raw:
+                self.fast_file = (self.folder / "current_1k.csv").open("w", newline="")
+                self.writer = csv.writer(self.fast_file)
+                self.writer.writerow(
+                    ["ms", "adc", "raw_pA", "window_ms", "mean_pA", "offset_pA", "corrected_pA", "rail"]
+                )
+                self.filter_view.start(cfg)
         except OSError as e:
             self.log(str(e))
             return
@@ -620,13 +646,23 @@ class MainWindowController(W.QMainWindow):
                     if self.monitor_only
                     else "发送输出配置，等待主控确认"
                 )
-                self.send(frame(self.cfg, self.monitor_only))
+                request = frame(self.cfg, self.monitor_only)
+                if self.fast_file:
+                    request = request.replace("@MON ", "@RAW ")
+                self.send(request)
                 return
             self.valid = True
             self.log(line)
             self.stop()
             return
         if not self.valid:
+            return
+        if key == "CAP" and data == "RAW1K":
+            self.can_raw = True
+            return
+        if key == "RAW":
+            if self.fast_file and self.state == "MONITOR":
+                self.writer.writerows(self.filter_view.stream.block(data))
             return
         if key == "CAP" and data == "ULNRUN":
             self.can_run_motor = True
@@ -660,6 +696,8 @@ class MainWindowController(W.QMainWindow):
             if data in ("LOCKED", "FAULT"):
                 self.end_record()
             self.sync(data)
+            if data == "MONITOR" and self.fast_file:
+                self.open_filter()
             self.log(line)
             if data == "HOLD":
                 u.radioButton_lineCC.setChecked(True)
@@ -772,6 +810,9 @@ class MainWindowController(W.QMainWindow):
         self.log(line)
 
     def plot(self):
+        if self.fast_file and self.state == "MONITOR":
+            self.fast_file.flush()
+            self.filter_view.draw()
         if self.history and self.ui.checkBox_curve.isChecked():
             for trace, values in zip(self.traces, np.array(self.history).T):
                 trace.setData(values)

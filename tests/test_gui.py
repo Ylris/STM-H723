@@ -348,3 +348,56 @@ def test_calibration(monkeypatch, tmp_path):
     finally:
         w.close()
         app.processEvents()
+
+
+def test_monitor_filter(monkeypatch, tmp_path):
+    import numpy as np
+    from current_filter import spectrum
+
+    monkeypatch.setattr(gui, "BASE", tmp_path)
+    monkeypatch.setattr(settings, "PREFS", tmp_path / "no-prefs")
+    monkeypatch.setattr(gui, "Serial", Sim)
+    monkeypatch.setattr(
+        gui, "comports", lambda: [SimpleNamespace(vid=0x483, pid=0x5740, device="SIM")]
+    )
+    app = W.QApplication.instance() or W.QApplication([])
+    w = gui.MainWindowController()
+    w.show()
+    try:
+        w.quick_connect()
+        QtTest.QTest.qWait(150)
+        w.monitor.click()
+        QtTest.QTest.qWait(280)
+        d = w.filter_view
+        assert d.isVisible() and w.state == "MONITOR"
+        s = d.stream
+        assert len(s.history) > 20
+        d.safe.setChecked(True)
+        d.take.click()
+        assert s.capture == []
+        start = s.next_ms
+        for i in range(0, 5200, 10):
+            t = np.arange(i, i + 10)
+            # 100 pA offset, 1000 pA at 50 Hz, then 500 pA DC signal.
+            codes = (
+                32768
+                - 32
+                - np.rint(320 * np.sin(t * np.pi / 10)).astype(int)
+                - 160 * (t >= 3100)
+            )
+            w.handle(f"RAW={start + i}," + "".join(f"{val:04X}" for val in codes))
+        w.plot()
+        assert s.offset == 100 and s.history[-1][1] - s.offset == 500
+        raw = np.array(s.history)[:, 0]
+        f, a = spectrum(raw)
+        assert f[a.argmax()] == 50 and abs(a.max() - 1000) < 1
+        assert "50.0 Hz" in d.peak.text()
+        w.handle(f"RAW={s.next_ms + 1}," + "8000" * 10)
+        assert s.offset is None and s.gaps == 1 and len(s.history) == 10
+        w.stop()
+        QtTest.QTest.qWait(100)
+        assert not d.isVisible()
+        assert ",100.0,500.0,0" in (w.folder / "current_1k.csv").read_text()
+    finally:
+        w.close()
+        app.processEvents()

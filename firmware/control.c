@@ -11,6 +11,10 @@ enum State { LOCKED, MONITOR, READY, APPROACH, COARSE, HOLD, SCAN, SWEEP, FAULT,
 static const char *names[] = {"LOCKED", "MONITOR", "READY", "APPROACH", "COARSE",
                               "HOLD",   "SCAN",    "SWEEP", "FAULT", "ULNTEST", "ULNRUN"};
 static uint32_t last_hold;
+static bool fast_monitor;
+static unsigned block_count;
+static uint32_t block_start;
+static char block[41];
 static enum State state;
 enum {
     RANGE,
@@ -183,6 +187,7 @@ static void configure(const char *s, bool monitor) {
         emit("ERR=LOCK_FIRST\r\n");
         return;
     }
+    fast_monitor = false;
     configured = valid_filter = false;
     state = LOCKED;
     if (!parse_values(s, c, COUNT) || !settings_ok()) {
@@ -331,9 +336,26 @@ static void sample_pixel(void) {
     } else
         point();
 }
+// Ten consecutive 1 ms samples per USB line. Never bridge a missed tick.
+static void stream_adc(void) {
+    static const char digits[] = "0123456789ABCDEF";
+    if (!block_count || now - block_start != block_count) {
+        block_count = 0;
+        block_start = now;
+    }
+    for (unsigned i = 0; i < 4; i++)
+        block[4 * block_count + i] = digits[(raw >> (12 - 4 * i)) & 15];
+    if (++block_count == 10) {
+        block_count = 0;
+        emit("RAW=%lu,%s\r\n", (unsigned long)block_start, block);
+    }
+}
+
 static void run_control(void) {
     if (!measure())
         return;
+    if (state == MONITOR && fast_monitor)
+        stream_adc();
     switch (state) {
     case COARSE:
         if (step_dir * c[DIR] > 0 && abs(pa) >= c[TARGET]) {
@@ -466,6 +488,7 @@ static void command(char *s) {
     if (!strcmp(s, "VERSI00000")) {
         emit("VERSI=H723-STM-1\r\n");
         emit("CAP=ULNTEST\r\n");
+        emit("CAP=RAW1K\r\n");
         emit("CAP=ULNRUN\r\n");
         return;
     }
@@ -496,6 +519,12 @@ static void command(char *s) {
     }
     if (!strncmp(s, "@ULNRUN ", 8) && parse_values(s + 7, a, 1)) {
         test_motor(a[0], true);
+        return;
+    }
+    if (!strncmp(s, "@RAW ", 5)) {
+        configure(s + 4, true);
+        block_count = 0;
+        fast_monitor = state == MONITOR;
         return;
     }
     if (!strncmp(s, "@MON ", 5)) {

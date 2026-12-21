@@ -224,3 +224,28 @@ def test_continuous_interlocks():
         assert "STATE=ULNRUN" not in run(setup, "@ULNRUN 1")
     for arg in ["0", "8", "-8", "1 1"]:
         assert "STATE=ULNRUN" not in run("@ULNRUN " + arg)
+
+
+def test_raw_monitor_only():
+    cmd = frame(DEFAULTS, True)
+    fast = cmd.replace("@MON", "@RAW")
+    lines = run(
+        "VERSI00000",
+        "!r32769",
+        fast,
+        "!t9",
+        "!r32770",
+        "!t11",
+        "@STOP",
+        cmd,
+        "!t50",
+        "!p",
+    )
+    assert "CAP=RAW1K" in lines
+    assert [v for v in lines if v.startswith("RAW=")] == [
+        "RAW=1," + "8001" * 9 + "8002",
+        "RAW=11," + "8002" * 10,
+    ]
+    assert lines[-1] == "OUTPUT=32768,32768,32768,0,0"
+    assert "ERR=CONFIG_FIRST" in run(fast, "@ARM")
+    assert not any(v.startswith("RAW=") for v in run(fast, "!t9", arm(), "!t100"))
