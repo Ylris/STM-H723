@@ -259,3 +259,92 @@ def test_unsafe_input_keeps_approach_disabled(monkeypatch, tmp_path):
     finally:
         w.close()
         app.processEvents()
+
+
+def test_calibration(monkeypatch, tmp_path):
+    import pytest
+    from calibration import Calibration, limits
+
+    monkeypatch.setattr(gui, "BASE", tmp_path)
+    monkeypatch.setattr(settings, "PREFS", tmp_path / "no-prefs")
+    monkeypatch.setattr(gui, "Serial", Sim)
+    monkeypatch.setattr(
+        gui, "comports", lambda: [SimpleNamespace(vid=0x483, pid=0x5740, device="SIM")]
+    )
+    app = W.QApplication.instance() or W.QApplication([])
+    w = gui.MainWindowController()
+    w.show()
+
+    def wait(condition):
+        for _ in range(150):
+            QtTest.QTest.qWait(15)
+            if condition():
+                return
+        raise AssertionError(w.ui.textBrowser.toPlainText())
+
+    try:
+        w.quick_connect()
+        wait(lambda: w.state == "LOCKED")
+        w.settings.widgets["driver"].setCurrentIndex(1)
+        w.settings.widgets["budget"].setValue(2000)
+        d = w.bench = Calibration(w)
+        d.show()
+        d.check.setChecked(True)
+        w.port.write(b"!r33000\n")
+        d.start.click()
+        wait(lambda: w.state == "LOCKED")
+        assert not d.running
+        w.port.write(b"!r32768\n")
+        d.check.setChecked(True)
+        d.start.click()
+        wait(lambda: w.state == "READY")
+        assert not w.ui.pushButton_approach.isEnabled()
+        assert not any(w.cfg[k] for k in ("driver", "budget", "xy_limit", "bias_mV"))
+        d.levels[1].click()
+        w.port.write(b"!r32928\n")
+        wait(lambda: d.code == 41 and "32928" in d.readout.text())
+        assert "32928" in d.expect.text()
+        d.stop.click()
+        wait(lambda: w.state == "LOCKED")
+        d.tabs.setCurrentIndex(1)
+        w.port.write(b"!r32768\n")
+        for side, sign in enumerate((1, -1)):
+            d.side.setCurrentIndex(side)
+            d.span.setValue(12)
+            d.step.setValue(10)
+            d.check.setChecked(True)
+            d.start.click()
+            wait(lambda: w.state == "READY")
+            out, back = (d.plus, d.minus) if sign > 0 else (d.minus, d.plus)
+            assert not back.isEnabled()
+            out.click()
+            assert not out.isEnabled()
+            wait(lambda sign=sign: d.code == 32768 + sign * 10)
+            out.click()
+            wait(lambda sign=sign: d.code == 32768 + sign * 12)
+            assert not out.isEnabled()
+            back.click()
+            wait(lambda sign=sign: d.code == 32768 + sign * 2)
+            d.stop.click()
+            wait(lambda: w.state == "LOCKED")
+        d.tabs.setCurrentIndex(2)
+        c = d.calc
+        c.far.setValue(32868)
+        c.near.setValue(32768)
+        c.travel.setValue(200)
+        c.wanted.setValue(101)
+        c.apply.click()
+        assert w.settings.widgets["end"].value() == 32818
+        assert limits(32768, 32868, 200, 101, 0, 50) == (32768, 32818)
+        with pytest.raises(ValueError):
+            limits(32768, 32868, 200, 101, 1, 50)
+        with pytest.raises(ValueError):
+            limits(32768, 32868, 200, 201, 0, 100)
+        d.tabs.setCurrentIndex(1)
+        d.check.setChecked(True)
+        d.start.click()
+        d.reject()
+        wait(lambda: w.state == "LOCKED")
+    finally:
+        w.close()
+        app.processEvents()

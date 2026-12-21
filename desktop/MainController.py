@@ -11,6 +11,7 @@ import numpy as np
 
 # PyQt5 may report question marks for non-ASCII installation paths on macOS.
 import PyQt5
+from calibration import Calibration
 from CommandSend import CommandSendHandle
 from motor_test import MotorTest
 from protocol import SPANS, VERSION, Scan, directory, frame
@@ -32,7 +33,7 @@ class MainWindowController(W.QMainWindow):
         super().__init__()
         self.ui = u = Ui_MainWindow()
         u.setupUi(self)
-        self.setWindowTitle("OpenSTM   /   STM32H723   ·   整机联调 (握手修正版)")
+        self.setWindowTitle("OpenSTM   /   STM32H723   ·   整机联调 (标定版)")
         self.port = None
         self.state = "OFFLINE"
         self.rx = bytearray()
@@ -41,6 +42,7 @@ class MainWindowController(W.QMainWindow):
         self.config_deadline = 0
         self.monitor_only = True
         self.can_test_motor = self.can_run_motor = False
+        self.bench = None
         self.motor_dialog = None
         self.active = None
         self.last = None
@@ -100,6 +102,7 @@ class MainWindowController(W.QMainWindow):
             "background:#ae2834;color:white;padding:6px 12px;font-weight:bold;border-radius:4px"
         )
         W.QShortcut(G.QKeySequence("Esc"), self, activated=self.stop)
+        self.calibrate = action("台架标定", self.calibration)
         action("联调参数", lambda: u.tabWidget.setCurrentIndex(4))
         action("数据目录", self.open_folder)
         self.reading = W.QLabel("  还没有采样")
@@ -358,8 +361,11 @@ class MainWindowController(W.QMainWindow):
             self.reading.setText("  未采集")
         self.status.setText("   H723   /   " + state)
         u = self.ui
-        ready = state == "READY"
-        live = state in ("READY", "HOLD")
+        self.calibrate.setEnabled(state in ("LOCKED", "OFFLINE") and not self.bench)
+        if self.bench:
+            self.bench.refresh()
+        ready = state == "READY" and not self.bench
+        live = state in ("READY", "HOLD") and not self.bench
         locked = state in ("LOCKED", "MONITOR", "FAULT") and self.valid
         u.pushButton_UART_Connect.setText("Disconnect" if self.port else "Connect")
         self.connect_action.setText("断开" if self.port else "连接")
@@ -387,6 +393,17 @@ class MainWindowController(W.QMainWindow):
                 self.motor_dialog.reject()
             else:
                 self.motor_dialog.refresh()
+
+    def calibration(self):
+        if self.bench or self.state not in ("LOCKED", "OFFLINE"):
+            return
+        self.bench = Calibration(self)
+        try:
+            self.bench.exec_()
+        finally:
+            self.bench.deleteLater()
+            self.bench = None
+            self.sync(self.state)
 
     def test_motor(self):
         if not self.can_test_motor or self.state != "LOCKED" or self.motor_dialog:
@@ -521,9 +538,13 @@ class MainWindowController(W.QMainWindow):
         if not self.valid or self.port is not port or self.state != origin:
             self.log("确认期间连接或状态变化，取消本次配置。")
             return
+        self.start_config(cfg, monitor, "monitor" if monitor else "control")
+
+    def start_config(self, cfg, monitor, kind):
+        origin = self.state
         try:
             self.end_record()
-            self.folder = directory(BASE, "monitor" if monitor else "control")
+            self.folder = directory(BASE, kind)
             (self.folder / "settings.json").write_text(json.dumps(cfg, indent=2))
             self.telemetry = (self.folder / "live.csv").open("w", buffering=1)
             self.telemetry.write("state,ms,adc,current_pA,filtered_pA,z,error_pA\n")
@@ -555,6 +576,14 @@ class MainWindowController(W.QMainWindow):
         try:
             t = time.monotonic()
             self.check_config_timeout()
+            if (
+                self.bench
+                and self.bench.pending
+                and self.state == "READY"
+                and t >= self.bench.deadline
+            ):
+                self.log("标定指令超时，已请求停止，请核实实际输出。")
+                self.stop()
             if not self.port:
                 return
             if self.valid and t - self.last_ping > 0.18:
@@ -636,6 +665,27 @@ class MainWindowController(W.QMainWindow):
                 u.radioButton_lineCC.setChecked(True)
                 u.radioButton_scan_cc.setChecked(True)
             return
+        if self.bench and self.bench.running:
+            if key == "ADC" and self.state == "WAIT_CONFIG":
+                raw = int(data.split(",")[1])
+                self.bench.baseline_ok = (
+                    data.split(",")[0] == "1" and abs(raw - 32768) <= 64
+                )
+                if not self.bench.baseline_ok:
+                    self.bench.warning = (
+                        f"ADC {raw}，请核实量程和接线，启动前须在零点 ±20 mV 内。"
+                    )
+                    self.log(
+                        f"标定前 ADC 偏离零点超过 20 mV ({raw})，取消启用，请检查接线。"
+                    )
+                    self.stop()
+                return
+            if key == "CONFIG" and not self.bench.baseline_ok:
+                self.stop()
+                return
+            if key == "SET":
+                self.bench.ack(data)
+                return
         if key == "CONFIG":
             if data == "OK" and self.state == "WAIT_CONFIG" and not self.monitor_only:
                 self.log("CONFIG=OK，发送 @ARM，等待 READY")
@@ -675,6 +725,8 @@ class MainWindowController(W.QMainWindow):
             _ms, raw, pa, smooth, z, err = map(int, data.split(","))
             if self.telemetry:
                 self.telemetry.write(self.state + "," + data + "\n")
+            if self.bench:
+                self.bench.sample(raw)
             self.history.append((smooth, err, z))
             if z < 0:
                 self.codes.append(raw)
